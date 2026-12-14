@@ -9,19 +9,18 @@ Design (matches the Stripe implementation planner for this use case):
 """
 import asyncio
 import re
-import time
 from datetime import datetime, timezone
 
 import httpx
 import stripe
-from fastapi import APIRouter, Request, HTTPException
+from fastapi import APIRouter, Request, HTTPException, Response
 from pydantic import BaseModel
 from sqlalchemy import select
 
 from .config import (settings, PLAN_MINUTES, TRIAL_DAYS, SUBSCRIPTION_LOOKUP_KEYS,
                      TOPUP_LOOKUP_KEYS, new_subscriber_label)
-from . import analytics, config, database
-from .models import User, Subscription, CreditTopup, StripeEvent, SignupAttribution, LifecycleEmail
+from . import analytics, config, database, evidence
+from .models import User, Subscription, CreditTopup, StripeEvent, SignupAttribution
 from .auth import get_current_user_required, get_session_user_required
 
 router = APIRouter()
@@ -41,6 +40,12 @@ def _money(cents, currency="usd") -> str:
     """'$59.00' from Stripe's integer-cents + currency."""
     sym = {"usd": "$", "eur": "€", "gbp": "£"}.get((currency or "usd").lower(), "")
     return f"{sym}{(cents or 0) / 100:,.2f} {(currency or 'usd').upper()}"
+
+
+def _period_minutes(plan: str, interval: str) -> int:
+    """Authoritative minutes granted per billing period (12x upfront for yearly)."""
+    monthly = PLAN_MINUTES[plan]
+    return monthly * 12 if interval == "year" else monthly
 
 
 # --------------------------------------------------------------------------- #
@@ -65,9 +70,13 @@ async def get_catalog(force=False):
             interval = md.get("interval") or p.recurring.get("interval")
             if plan not in PLAN_MINUTES:
                 continue
+            monthly_minutes = PLAN_MINUTES[plan]
+            period_minutes = _period_minutes(plan, interval)
             entry = {
                 "kind": "subscription", "price_id": p.id, "lookup_key": p.lookup_key,
-                "plan": plan, "interval": interval, "minutes": PLAN_MINUTES[plan],
+                "plan": plan, "interval": interval, "minutes": period_minutes,
+                "monthly_minutes": monthly_minutes,
+                "upfront_annual": interval == "year",
                 "amount": p.unit_amount, "currency": p.currency,
             }
             plans.append(entry)
@@ -75,7 +84,8 @@ async def get_catalog(force=False):
             minutes = int(md.get("topup_minutes", 0))
             entry = {
                 "kind": "topup", "price_id": p.id, "lookup_key": p.lookup_key,
-                "minutes": minutes, "amount": p.unit_amount, "currency": p.currency,
+                "minutes": minutes, "watermark_free": True,
+                "amount": p.unit_amount, "currency": p.currency,
             }
             topups.append(entry)
         by_id[p.id] = entry
@@ -130,8 +140,11 @@ async def _blocking_sub_status(user_id):
 # Endpoints
 # --------------------------------------------------------------------------- #
 @router.get("/api/billing/plans")
-async def list_plans():
+async def list_plans(response: Response):
     cat = await get_catalog()
+    # The same catalog for everyone, asked for by every pricing view: the
+    # browser may reuse it for a few minutes.
+    response.headers["Cache-Control"] = "public, max-age=300"
     return {"plans": cat["plans"], "topups": cat["topups"]}
 
 
@@ -147,11 +160,6 @@ CONSENT_MESSAGE = (
     "EU: if you withdraw within 14 days, minutes already used are charged."
 )
 
-# An unpaid session expires after this long, and checkout.session.expired is
-# what mails the recovery link (cloud/lifecycle.py). Stripe's default is 24 h,
-# by which time the intent is gone; 30 min is the minimum it accepts.
-CHECKOUT_EXPIRES_SECONDS = 3600
-
 _SOURCE_RE = re.compile(r"^[a-z0-9_]{1,40}$")
 
 
@@ -161,18 +169,6 @@ class CheckoutRequest(BaseModel):
     # Saved on the session so Stripe-side data can be split by origin, and used
     # to send whoever cancels back to where they came from.
     source: str = ""
-
-
-async def _has_promo_code(user_id, source: str) -> bool:
-    """Show Stripe's "Add promotion code" link only to someone who was given a
-    code: the win-back email is the only place one is handed out. For everyone
-    else an empty code field is an invitation to leave and hunt for one."""
-    if source.startswith("pricing_email_winback"):
-        return True
-    async with database.session() as s:
-        row = (await s.execute(select(LifecycleEmail.id).where(
-            LifecycleEmail.user_id == user_id, LifecycleEmail.kind == "winback"))).first()
-    return row is not None
 
 
 @router.post("/api/billing/checkout")
@@ -210,7 +206,6 @@ async def create_checkout(body: CheckoutRequest, request: Request):
         cancel_url = f"{fe}/#/pricing?checkout=cancel"
     else:
         cancel_url = f"{fe}/#app?checkout=cancel"
-    promo = await _has_promo_code(user.id, source)
     kwargs = dict(
         mode=mode,
         customer=customer_id,
@@ -218,8 +213,10 @@ async def create_checkout(body: CheckoutRequest, request: Request):
         client_reference_id=str(user.id),
         success_url=f"{fe}/#/account?checkout=success",
         cancel_url=cancel_url,
-        allow_promotion_codes=promo,
-        expires_at=int(time.time()) + CHECKOUT_EXPIRES_SECONDS,
+        # Stripe's default 24 h expiry and the code field for everyone: the 1 h
+        # expiry and the code field only for win-back recipients coincided with
+        # fewer completed checkouts, so both went back to the defaults.
+        allow_promotion_codes=True,
         # Business customers need their legal name and VAT on the invoice to
         # deduct the tax, and this is the only place they can ever type them:
         # nothing in the dashboard asks for fiscal data. Without it every
@@ -236,7 +233,7 @@ async def create_checkout(body: CheckoutRequest, request: Request):
         customer_update={"name": "auto", "address": "auto"},
         # Recovery makes Stripe hand the checkout.session.expired webhook a URL
         # that reopens the same cart, which cloud/lifecycle.py mails once.
-        after_expiration={"recovery": {"enabled": True, "allow_promotion_codes": promo}},
+        after_expiration={"recovery": {"enabled": True, "allow_promotion_codes": True}},
         metadata={
             "user_id": str(user.id),
             "kind": entry["kind"],
@@ -249,6 +246,9 @@ async def create_checkout(body: CheckoutRequest, request: Request):
     # kept as the documented grandfathering mechanism.
     if mode == "subscription" and TRIAL_DAYS > 0:
         kwargs["subscription_data"] = {"trial_period_days": TRIAL_DAYS}
+    evidence.record_event(
+        user_id=user.id, email=user.email, kind="checkout", method="stripe_checkout",
+        request=request, meta={k: kwargs["metadata"][k] for k in ("plan", "kind", "minutes")})
     consent = dict(
         consent_collection={"terms_of_service": "required"},
         custom_text={"terms_of_service_acceptance": {"message": CONSENT_MESSAGE}},
@@ -413,6 +413,9 @@ async def stripe_webhook(request: Request):
             return {"ok": True, "dedup": True}
 
     await handle_event(event)
+    # A plan or a top-up may have changed: nobody's remembered snapshot stands.
+    from .auth import forget_current_user
+    forget_current_user()
 
     async with database.session() as s:
         async with s.begin():
@@ -504,6 +507,11 @@ async def _apply_topup(session_obj: dict):
             )).scalar_one_or_none()
             acquisition = await _acquisition_properties(s, user_id)
 
+    # Free users who buy a top-up pack immediately get watermark-free clips and
+    # normal paid queue priority (Starter priority = 1; never downgrades Pro).
+    asyncio.create_task(_unmark_after_upgrade(user_id))
+    await _reprioritize_waiting_jobs(user_id, "starter")
+
     amount_txt = ""
     total = session_obj.get("amount_total")
     if total:
@@ -563,6 +571,34 @@ async def _unmark_after_upgrade(user_id):
         print(f"⚠️  Could not unmark the library of {user_id} after upgrade: {e}")
 
 
+# app.py hands us ``(user_id, priority)``: move that user's waiting jobs up.
+_local_reprioritize = None
+
+
+def register_local_reprioritize(fn):
+    global _local_reprioritize
+    _local_reprioritize = fn
+
+
+async def _reprioritize_waiting_jobs(user_id, plan):
+    """A live plan dispatches at ``PLAN_PRIORITY[plan]``: the videos this user
+    already has in the queue get it too ("paid plans skip the line"). Called on
+    every live upsert, not only the free -> paid one: it is idempotent and also
+    covers an upgrade between paid plans and a renewal that arrives after the
+    period had lapsed. Top-ups do not call it: a new job of a pack buyer gets
+    no better priority either (``user.plan`` stays free), and packs never
+    promise to skip the queue. The callback reads and rewrites manifests in a
+    worker thread, off the event loop. Never raises: Stripe must get its 200."""
+    if _local_reprioritize is None or plan not in config.PLAN_PRIORITY:
+        return
+    try:
+        got = _local_reprioritize(user_id, config.PLAN_PRIORITY[plan])
+        if asyncio.iscoroutine(got):
+            await got
+    except Exception as e:
+        print(f"⚠️  Could not reprioritize the queued jobs of {user_id}: {e}")
+
+
 async def _upsert_subscription(sub_obj: dict, event_created: datetime):
     price_id = _sub_price_id(sub_obj)
     info = plan_info_for_price(price_id)
@@ -573,11 +609,20 @@ async def _upsert_subscription(sub_obj: dict, event_created: datetime):
         return  # unknown price — ignore
     plan = info["plan"]
     interval = info["interval"]
-    minutes = PLAN_MINUTES[plan]
+    minutes = _period_minutes(plan, interval)
 
     async with database.session() as s:
         async with s.begin():
-            user_id = await _user_id_for_customer(s, sub_obj.get("customer"))
+            # Lock the user, not just their subscription row: for a first
+            # subscription there is no row yet, so FOR UPDATE on it locks
+            # nothing, and Checkout's created + updated (sent within ms of each
+            # other) both INSERT, the second one hitting the UNIQUE(user_id).
+            # NO KEY UPDATE serializes webhooks of the same user without
+            # blocking inserts elsewhere that only reference users by FK.
+            user_id = (await s.execute(
+                select(User.id).where(User.stripe_customer_id == sub_obj.get("customer"))
+                .with_for_update(key_share=True)
+            )).scalar_one_or_none()
             if not user_id:
                 return
             row = (await s.execute(
@@ -645,6 +690,8 @@ async def _upsert_subscription(sub_obj: dict, event_created: datetime):
         # watermark now (cloud/videos): the upgrade modal promised exactly
         # that. Fire-and-forget: Stripe must get its 200 whatever R2 does.
         asyncio.create_task(_unmark_after_upgrade(user_id))
+    if now_status in LIVE_STATUSES:
+        await _reprioritize_waiting_jobs(user_id, plan)
     label = new_subscriber_label(now_status) if is_new_sub else None
     if label:
         from .alerts import send_admin_alert, user_ref
@@ -672,14 +719,16 @@ async def _upsert_subscription(sub_obj: dict, event_created: datetime):
             "🔻 Subscription canceled",
             f"A {plan} subscriber just canceled in the Stripe portal"
             f"{f' (reason: {feedback})' if feedback else ''}.\n"
-            f"Access continues until {end_dt:%Y-%m-%d}. Google-authed users then "
-            f"drop to the free plan (clips expire after 7 days); others keep their "
-            f"videos {VIDEO_RETENTION_GRACE_DAYS} more days before deletion.",
+            f"Access continues until {end_dt:%Y-%m-%d}, and the library is kept "
+            f"{VIDEO_RETENTION_GRACE_DAYS} more days after that. Accounts that fall "
+            f"back to the free plan then follow its 7-day clip expiry.",
         )
 
 
 async def _set_subscription_status(sub_obj: dict, status: str, event_created: datetime,
                                    only_from: frozenset | None = None):
+    """Returns ``(user_id, plan, previous_status)`` when it changed the row,
+    else None."""
     async with database.session() as s:
         async with s.begin():
             row = (await s.execute(
@@ -693,8 +742,10 @@ async def _set_subscription_status(sub_obj: dict, status: str, event_created: da
                 return
             if only_from is not None and row.status not in only_from:
                 return
+            prev = row.status
             row.status = status
             row.last_event_at = event_created
+            return row.user_id, row.plan, prev
 
 
 def _invoice_subscription_id(invoice_obj: dict) -> str | None:
@@ -725,8 +776,17 @@ async def _set_subscription_status_by_invoice(invoice_obj: dict, status: str, ev
         return
     if status == "past_due" and invoice_obj.get("billing_reason") == "subscription_create":
         return
-    await _set_subscription_status({"id": sub_id}, status, event_created,
-                                   only_from=_INVOICE_STATUS_FROM[status])
+    changed = await _set_subscription_status({"id": sub_id}, status, event_created,
+                                             only_from=_INVOICE_STATUS_FROM[status])
+    if changed and status in LIVE_STATUSES:
+        # Paying a past_due/unpaid invoice is a renewal after a lapse: while it
+        # lapsed new jobs were queued and rendered as free, so the same promise
+        # as a new subscription applies (subscription.updated may come later,
+        # or not at all for this transition).
+        user_id, plan, prev = changed
+        if became_live(prev, status):
+            asyncio.create_task(_unmark_after_upgrade(user_id))
+        await _reprioritize_waiting_jobs(user_id, plan)
 
 
 async def _notify_invoice_paid(invoice_obj: dict):

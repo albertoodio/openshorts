@@ -1,10 +1,17 @@
-"""Operational email alerts for the admin (proxy out of credits, high failure rate).
+"""Operational alerts for the admin (Telegram chat, plus ADMIN_EMAIL with SMTP).
 
-Tracks recent managed-job outcomes in memory and emails ADMIN_EMAIL (via Resend)
-when something looks broken, with a per-alert cooldown so it never spams.
+Only what needs someone now goes out on the spot (``urgent=True``): a dead
+download route, expired cookies, jobs failing in bulk, paid jobs stuck. The
+rest (payments, sign-ups of a plan, cancellations, free-queue backlog, paid
+proxy use...) is held and summed up in the daily digest (cloud/digest.py):
+one message a day instead of one per event (``TELEGRAM_ALERTS=all`` brings the
+per-event messages back).
 """
+import html as _html
 import asyncio
+import json
 import os
+import re
 import time
 from collections import deque
 
@@ -16,6 +23,9 @@ _last_alert = {}                    # alert kind -> last-sent epoch
 _ALERT_COOLDOWN = 3600              # 1 hour between repeats of the same alert
 _FAIL_WINDOW_MIN = 6               # need at least this many recent jobs to judge a rate
 _FAIL_THRESHOLD = 5                # ...and this many failures among them
+_FAILRATE_COOLDOWN = 3 * 3600       # an urgent failure-rate page at most every 3 h
+# Failure categories that are the user's video, not an outage: they never page.
+_CONTENT_FAILURES = ("no audio", "blocked content (user video)", "no clips found (user video)")
 
 # Specific signatures of a genuine proxy / download-stage failure. Kept precise
 # on purpose: a bare "proxy"/"credit"/"balance" match fired on any job whose logs
@@ -37,16 +47,72 @@ _PROXY_HINTS = (
 )
 
 
+# An exit that answers the CONNECT with 403 is up and paid for: it refuses
+# that one site (a provider that does not carry it). Topping up changes
+# nothing, so only the signatures that do speak of the account count.
+_EXIT_REFUSAL = "tunnel connection failed: 403"
+_ACCOUNT_HINTS = (
+    "proxy authentication required",
+    "407 proxy",
+    "http error 407",
+    "402 payment required",
+    "out of credits",
+    "insufficient balance",
+)
+
+
+# A static exit answering the CONNECT with 429: the provider's fair-usage
+# threshold for the period is spent and the plan is down to one connection per
+# IP. Not a balance, not one site: every static refuses every request until
+# the subscription is renewed (30-nov-2026, hours of failed downloads behind
+# an alert that said "check your proxy balance").
+_STATIC_CAP = "tunnel connection failed: 429"
+
+
+def _looks_like_static_cap(err: str) -> bool:
+    e = (err or "").lower()
+    return _STATIC_CAP in e or ("proxyerror" in e and "429 too many requests" in e)
+
+
 def _looks_like_proxy_error(err: str) -> bool:
     e = (err or "").lower()
+    if _looks_like_static_cap(e):
+        return False
+    if _EXIT_REFUSAL in e:
+        return any(k in e for k in _ACCOUNT_HINTS)
     return any(k in e for k in _PROXY_HINTS)
+
+
+# The AI provider refusing the ACCOUNT, not the video: its prepaid credit is
+# used up or the project reached its spending cap. Every job fails from then
+# on, and each ends on "did not return usable clips", which reads as the
+# user's video and was held for the digest while nothing came out for hours.
+_AI_ACCOUNT_HINTS = (
+    "prepayment credits",
+    "credits are depleted",
+    "spending cap",
+    # OpenAI-compatible providers (xAI and the like) behind LLM_BASE_URL.
+    "used all available credits",
+    "doesn't have any credits",
+    "monthly spending limit",
+    "insufficient credits",
+)
+
+
+def _looks_like_ai_account_error(err: str) -> bool:
+    e = (err or "").lower()
+    return any(k in e for k in _AI_ACCOUNT_HINTS)
 
 
 def _classify_failure(err: str) -> str:
     """One-word category for the last error, so the alert points the right way."""
     e = (err or "").lower()
+    if _looks_like_static_cap(e):
+        return "static proxy cap"
     if _looks_like_proxy_error(e):
         return "proxy"
+    if _looks_like_ai_account_error(e):
+        return "ai provider account"
     if "no_audio" in e or "no audio" in e:
         return "no audio"
     if "sign in to confirm" in e or "not a bot" in e or "http error 403" in e \
@@ -69,9 +135,9 @@ def _classify_failure(err: str) -> str:
     return "mixed"
 
 
-def _cooldown_ok(kind: str) -> bool:
+def _cooldown_ok(kind: str, cooldown: int = _ALERT_COOLDOWN) -> bool:
     now = time.time()
-    if now - _last_alert.get(kind, 0) < _ALERT_COOLDOWN:
+    if now - _last_alert.get(kind, 0) < cooldown:
         return False
     _last_alert[kind] = now
     return True
@@ -96,6 +162,24 @@ def user_ref(user_id) -> str:
     return f"user {ref[:8]}" if ref else "a user"
 
 
+class TelegramSendError(RuntimeError):
+    """A failed Bot API call, its text already free of the bot token and the
+    chat id (httpx puts the request URL, token included, in its messages)."""
+
+
+def redact_telegram(text) -> str:
+    """``text`` without the bot token or the chat id, for logs and errors."""
+    out = str(text)
+    for secret, label in ((settings.telegram_bot_token, "<bot-token>"),
+                          (settings.telegram_chat_id, "<chat-id>")):
+        secret = str(secret or "").strip()
+        if len(secret) >= 4:
+            out = out.replace(secret, label)
+    # Any other bot URL that slipped in (a token rotated mid-flight).
+    import re
+    return re.sub(r"/bot[0-9]+:[A-Za-z0-9_-]+", "/bot<bot-token>", out)
+
+
 async def send_telegram(text: str, *, raise_errors: bool = False):
     """Push a plain-text message to the admin's Telegram chat. No-op if unset.
 
@@ -105,6 +189,7 @@ async def send_telegram(text: str, *, raise_errors: bool = False):
     """
     if not settings.telegram_configured:
         return
+    failure = None
     try:
         import httpx
         url = f"https://api.telegram.org/bot{settings.telegram_bot_token}/sendMessage"
@@ -115,13 +200,127 @@ async def send_telegram(text: str, *, raise_errors: bool = False):
             resp = await client.post(url, json=payload)
             resp.raise_for_status()
     except Exception as e:
-        if raise_errors:
-            raise
-        print(f"⚠️  Telegram alert failed: {e}")
+        failure = redact_telegram(f"{type(e).__name__}: {e}")
+    if failure is None:
+        return
+    if raise_errors:
+        # Raised outside the handler, so the original (whose message, args and
+        # request carry the token-bearing URL) is not even its context.
+        raise TelegramSendError(failure)
+    print(f"⚠️  Telegram alert failed: {failure}")
 
 
-async def send_admin_alert(subject: str, body: str):
-    """Notify the admin via every configured channel (email + Telegram)."""
+def per_event() -> bool:
+    """``TELEGRAM_ALERTS=all``: every alert goes out on its own, as before the
+    digest. Default: only the urgent ones do."""
+    return os.environ.get("TELEGRAM_ALERTS", "").strip().lower() == "all"
+
+
+# --- Held for the digest ---------------------------------------------------------
+# One JSON line per held alert in a file of the shared output dir, so a deploy
+# loses nothing and the digest of whichever instance sends it sees both
+# containers' events. Without a configured file (tests, self-host without a
+# state dir) they are counted in memory.
+_held_path = {"path": None}
+_held_mem = []
+_MONEY = re.compile(r"([$€£])\s?([0-9][0-9,]*(?:\.[0-9]+)?)")
+
+
+def configure_digest(state_dir):
+    _held_path["path"] = os.path.join(state_dir, ".alerts_held.jsonl") if state_dir else None
+
+
+def digest_key(subject: str) -> str:
+    """The kind of an alert, for counting: its first line without the figures
+    that change from one to the next ("💵 Payment received: $12.00 USD",
+    "⚠️ La cola sigue atascada (desde hace 3 h)")."""
+    line = str(subject or "").strip().splitlines()[0] if str(subject or "").strip() else "?"
+    line = re.split(r":\s| \(", line, maxsplit=1)[0]
+    return line.strip()[:80] or "?"
+
+
+def hold(subject: str):
+    """Keep an alert for the daily digest instead of sending it now."""
+    entry = {"t": time.time(), "k": digest_key(subject)}
+    money = _MONEY.search(str(subject or ""))
+    if money:
+        try:
+            entry["m"] = [money.group(1), float(money.group(2).replace(",", ""))]
+        except ValueError:
+            pass
+    path = _held_path["path"]
+    if not path:
+        _held_mem.append(entry)
+        return
+    try:
+        import fcntl
+        with open(path, "a") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError as e:
+        print(f"⚠️  Held alert not written ({e}); kept in memory")
+        _held_mem.append(entry)
+
+
+def take_held(until: float):
+    """The held alerts up to ``until``, removed from the store. Later ones
+    (written while the digest is being built) stay for tomorrow's."""
+    taken = [e for e in _held_mem if e.get("t", 0) <= until]
+    _held_mem[:] = [e for e in _held_mem if e.get("t", 0) > until]
+    path = _held_path["path"]
+    if not path or not os.path.exists(path):
+        return taken
+    try:
+        import fcntl
+        with open(path, "r+") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            keep = []
+            for line in fh:
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                (taken if float(e.get("t") or 0) <= until else keep).append(e)
+            fh.seek(0)
+            fh.truncate()
+            for e in keep:
+                fh.write(json.dumps(e, ensure_ascii=False) + "\n")
+    except OSError as e:
+        print(f"⚠️  Held alerts not read ({e})")
+    return taken
+
+
+def give_back(entries):
+    """A digest that could not be sent puts its alerts back for the retry."""
+    for e in entries:
+        _held_mem.append(e)
+
+
+def summarize_held(entries) -> list:
+    """One line per kind, busiest first: "🎉 New subscriber ×3", with the sum
+    of the amounts when the alerts carried one."""
+    counts, money = {}, {}
+    for e in entries:
+        k = e.get("k") or "?"
+        counts[k] = counts.get(k, 0) + 1
+        m = e.get("m")
+        if m and len(m) == 2:
+            per = money.setdefault(k, {})
+            per[m[0]] = per.get(m[0], 0.0) + float(m[1])
+    out = []
+    for k, n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])):
+        total = ", ".join(f"{sym}{v:,.2f}" for sym, v in sorted(money.get(k, {}).items()))
+        out.append(f"{k} ×{n}" + (f" ({total})" if total else ""))
+    return out
+
+
+async def send_admin_alert(subject: str, body: str, *, urgent: bool = False):
+    """Notify the admin. Urgent: now, on every configured channel (Telegram +
+    email). Otherwise held for the daily digest (unless ``per_event()``)."""
+    if not urgent and not per_event():
+        hold(subject)
+        print(f"📥 Alert held for the daily digest: {digest_key(subject)}")
+        return
     # Telegram first — instant, and configured independently of email.
     await send_telegram(f"{subject}\n\n{body}")
 
@@ -131,14 +330,46 @@ async def send_admin_alert(subject: str, body: str):
             print(f"⚠️  [ADMIN ALERT] {subject}\n{body[:500]}"
                   + ("" if to else "  (set ADMIN_EMAIL + SMTP_* or TELEGRAM_* to receive these)"))
         return
-    html = f"<pre style='font:13px/1.5 monospace;white-space:pre-wrap'>{body}</pre>"
+    # The body quotes job logs and error text: text, never markup.
+    html = ("<pre style='font:13px/1.5 monospace;white-space:pre-wrap'>"
+            f"{_html.escape(str(body))}</pre>")
     await send_email(to, f"[OpenShorts] {subject}", html)
+
+
+async def notify(text: str, *, urgent: bool = False):
+    """A one-message alert (first line = subject) under the same policy."""
+    text = str(text or "")
+    subject, _, body = text.partition("\n")
+    if not urgent and not per_event():
+        hold(subject)
+        print(f"📥 Alert held for the daily digest: {digest_key(subject)}")
+        return
+    await send_telegram(text)
 
 
 async def record_job_outcome(ok: bool, error_text: str = ""):
     """Record a managed job's result and fire an alert if the picture looks bad."""
     _recent.append(bool(ok))
     if ok:
+        return
+
+    # 0) The static proxies' fair-usage cap: renewing the subscription is the
+    # only fix, and the watcher takes it from here (nag, then the recovery
+    # restarts the period counter).
+    if _looks_like_static_cap(error_text):
+        _static_capped["since"] = _static_capped["since"] or time.time()
+        if _cooldown_ok("static_cap"):
+            await send_admin_alert(
+                "🔴 Static proxies hit their fair-usage cap: renew the subscription",
+                "A managed job failed because the static proxies answer every CONNECT "
+                "with 429 Too Many Requests: the provider's traffic threshold for this "
+                "period is spent. It is not the balance and not one video: nothing goes "
+                "through them until the subscription is renewed. Meanwhile uncached "
+                "YouTube downloads fall to the per-GB proxy until its daily budget runs "
+                "out, then fail.\n\n"
+                f"Error:\n{error_text[:600]}",
+                urgent=True,
+            )
         return
 
     # 1) Proxy / credits problem — most urgent, alert immediately AND open the
@@ -156,6 +387,22 @@ async def record_job_outcome(ok: bool, error_text: str = ""):
                 "balance — downloads will keep failing until it's topped up.\n"
                 "This repeats every 2 h until the proxy answers again.\n\n"
                 f"Error:\n{error_text[:1200]}",
+                urgent=True,
+            )
+        return
+
+    # 1b) The AI provider is out of credit or at its spending cap: one job is
+    # enough to know, every other one fails the same way until someone pays or
+    # raises the cap. Repeats hourly while jobs keep failing on it.
+    if _looks_like_ai_account_error(error_text):
+        if _cooldown_ok("ai_account"):
+            await send_admin_alert(
+                "🔴 AI provider refuses the account — out of credit or at its spending cap",
+                "A managed job failed because the AI provider turned the account "
+                "down. Every job fails until its credit is topped up or its cap "
+                "raised.\nThis repeats every hour while jobs keep failing on it.\n\n"
+                f"Error:\n{error_text[:1200]}",
+                urgent=True,
             )
         return
 
@@ -164,11 +411,18 @@ async def record_job_outcome(ok: bool, error_text: str = ""):
     # a silent upload, a bad video, etc.).
     recent = list(_recent)
     fails = recent.count(False)
-    if len(recent) >= _FAIL_WINDOW_MIN and fails >= _FAIL_THRESHOLD and _cooldown_ok("failrate"):
+    if len(recent) < _FAIL_WINDOW_MIN or fails < _FAIL_THRESHOLD:
+        return
+    category = _classify_failure(error_text)
+    # The user's own video (silent, blocked, nothing clip-shaped) is no outage:
+    # it goes to the digest. Anything else pages, at most every 3 h.
+    urgent = category not in _CONTENT_FAILURES
+    if _cooldown_ok("failrate", _FAILRATE_COOLDOWN if urgent else _ALERT_COOLDOWN):
         await send_admin_alert(
-            f"⚠️ High job failure rate ({_classify_failure(error_text)})",
+            f"⚠️ High job failure rate ({category})",
             f"{fails} of the last {len(recent)} managed jobs failed.\n\n"
             f"Last error:\n{error_text[:1200]}",
+            urgent=urgent,
         )
 
 
@@ -279,6 +533,8 @@ _PROXY_STRIKES = 2                  # consecutive failed probes before alerting
 _watch_down = {}                    # target name -> down-since epoch
 _watch_nag = {}                     # target name -> last-nag epoch
 _watch_strikes = {}                 # target name -> consecutive failed probes
+_watch_paged = {}                   # target name -> its down alert went out as urgent
+_static_capped = {"since": None}    # the statics answered 429 (fair-usage cap)
 
 _PAID_TARGET = "paid proxy"
 _STATIC_TARGET = "static proxy pool"
@@ -348,6 +604,13 @@ def _watch_severity(name):
             "to the PER-GB proxy (and fail once its daily budget is hit). Fix: log in "
             "to YouTube in a private window, export the cookies, close the window "
             "without logging out, update YOUTUBE_COOKIES and redeploy.")
+    if name == _STATIC_TARGET and _static_capped["since"]:
+        return "🔴", "static proxies hit their fair-usage cap", (
+            "Every CONNECT through the static IPs gets 429 Too Many Requests: the "
+            "provider's traffic threshold for this period is spent. Renew the static "
+            "proxy subscription. Until then uncached YouTube downloads use the per-GB "
+            "proxy and fail once its daily budget is spent. The period counter "
+            "restarts by itself when the statics answer again.")
     static_down = bool(_watch_down.get(_STATIC_TARGET))
     paid_down = bool(_watch_down.get(_PAID_TARGET))
     other_configured = len(_watch_targets()) > 1
@@ -368,39 +631,74 @@ async def _watch_update(name, ok, detail):
     now = time.time()
     if ok:
         _watch_strikes[name] = 0
+        note = ""
+        if name == _STATIC_TARGET and _static_capped["since"]:
+            capped_down = bool(_watch_down.get(name))
+            _static_capped["since"] = None
+            # Only a cap the probe itself saw: a renewal is what lifted it, so
+            # a new period starts now. A job's 429 the probe never confirmed
+            # restarts nothing.
+            if capped_down:
+                try:
+                    from . import static_proxy_budget
+                    static_proxy_budget.reset()
+                    note = " The fair-usage cap is lifted: the period counter restarts now."
+                except Exception:
+                    pass
         if _watch_down.get(name):
             mins = int((now - _watch_down[name]) / 60)
             await send_admin_alert(
                 f"✅ {name} recovered",
-                f"The {name} answers again after ~{mins} min down.",
+                f"The {name} answers again after ~{mins} min down.{note}",
+                urgent=bool(_watch_paged.get(name)),
             )
             _watch_down[name] = None
+            _watch_paged[name] = False
             _watch_nag[name] = 0.0
         return
     _watch_strikes[name] = _watch_strikes.get(name, 0) + 1
-    # A rotated session is deterministic (the same answer on every IP), so
-    # it does not get the benefit of the doubt a flaky proxy gets.
-    strikes = 1 if name == _COOKIE_TARGET else _PROXY_STRIKES
+    if name == _STATIC_TARGET and _looks_like_static_cap(detail):
+        _static_capped["since"] = _static_capped["since"] or now
+    # A rotated session or a spent fair-usage cap is deterministic (the same
+    # answer on every IP), so it does not get the benefit of the doubt a
+    # flaky proxy gets.
+    strikes = 1 if (name == _COOKIE_TARGET or (
+        name == _STATIC_TARGET and _static_capped["since"])) else _PROXY_STRIKES
     if not _watch_down.get(name):
         if _watch_strikes[name] < strikes:
             return  # one miss: wait for the next probe before saying anything
         _watch_down[name] = now
         _watch_nag[name] = now
         icon, headline, impact = _watch_severity(name)
+        # A lost safety net (ℹ️) is no emergency; a dead route or a route
+        # that bills per GB (🔴 / 🟠) is.
+        _watch_paged[name] = icon != "ℹ️"
         await send_admin_alert(
             f"{icon} {headline}",
             f"{impact}\n\nThe {name} failed {strikes} probe(s) in a row "
             f"({_PROXY_PROBE_INTERVAL // 60} min apart). This repeats every 2 h "
             f"until it answers again.\n\nProbe error: {detail[:400]}",
+            urgent=_watch_paged[name],
         )
     elif now - _watch_nag[name] >= _PROXY_RENOTIFY:
         _watch_nag[name] = now
         hours = (now - _watch_down[name]) / 3600
         icon, headline, impact = _watch_severity(name)
+        # Keep nagging only while nothing works (or the session is gone);
+        # the per-GB fallback carrying the jobs is in the digest.
         await send_admin_alert(
             f"{icon} {headline} ({hours:.1f} h)",
             f"{impact}\n\nProbe error: {detail[:400]}",
+            urgent=icon == "🔴" or name == _COOKIE_TARGET,
         )
+
+
+async def _static_budget_tick():
+    try:
+        from . import static_proxy_budget
+        await static_proxy_budget.check()
+    except Exception as e:
+        print(f"⚠️  Static proxy budget check error: {e}")
 
 
 async def proxy_watch_tick():
@@ -426,6 +724,7 @@ async def proxy_watch_tick():
         await _watch_update(_COOKIE_TARGET, _session_seen["logged_in"],
                             'watch page ytcfg says "LOGGED_IN":false with the '
                             'configured cookies attached')
+    await _static_budget_tick()
 
 
 async def proxy_watch_loop():

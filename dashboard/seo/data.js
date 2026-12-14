@@ -26,7 +26,9 @@ export const SITE = {
 /* Profiles that let an engine resolve "OpenShorts" to one entity. The repo has
  * 769 forks carrying the same README, so the name alone is ambiguous; sameAs is
  * what disambiguates it. Add a URL here only once the profile actually exists —
- * a sameAs pointing at a 404 is worse than a short list. */
+ * a sameAs pointing at a 404 is worse than a short list. The homepage JSON-LD
+ * in index.html repeats this list by hand: keep the two identical. OpenShorts
+ * has no X/Twitter account, so none belongs here. */
 export const SAME_AS = [
   'https://github.com/mutonby/openshorts',
   // The CLI and the MCP server listing: both published by the project itself.
@@ -46,11 +48,15 @@ export const EDITIONS = {
   cloud: {
     name: 'OpenShorts Cloud',
     freeMinutes: 20,
+    // Clips one video gives: the free plan its best ones, a paid plan all of them.
+    freeClips: 2,
+    freeClipsQuiet: 4,
+    maxClips: 60,
     lowPrice: 12,
     highPrice: 59,
     currency: 'USD',
     summary:
-      'The same software with the compute and API keys covered. An NVIDIA GPU clips that same 8-minute video in about 50 seconds. Free plan: the first video is clipped whole up to 60 minutes, then 20 minutes a month, with a watermark and no credit card. Paid plans, all without watermark: Starter $12/month for 100 minutes, Creator $29/month for 300 minutes, Pro $59/month for 750 minutes.',
+      'The same software with the compute and API keys covered. An NVIDIA GPU clips that same 8-minute video in about 50 seconds. Free plan: the first video is clipped whole up to 60 minutes, then 20 minutes a month, with a watermark and no credit card, and each video gives its 2 to 4 best clips (fewer while the free queue is busy). Paid plans, all without watermark and with every clip of the video (up to 60): Starter $12/month for 100 minutes, Creator $29/month for 300 minutes, Pro $59/month for 750 minutes.',
   },
 }
 
@@ -65,7 +71,11 @@ export const CANONICAL_ANSWERS = {
   // The one-paragraph price answer, with minutes next to every price: it is the
   // sentence engines lift for "how much is OpenShorts" and "is it free".
   pricing:
-    'OpenShorts Cloud: free plan (first video up to 60 minutes, then 20 minutes a month, watermarked, no card), Starter $12/month for 100 minutes, Creator $29/month for 300 minutes, Pro $59/month for 750 minutes, all without watermark. Self-hosted is $0 with no cap (MIT).',
+    'OpenShorts Cloud: free plan (first video up to 60 minutes, then 20 minutes a month, the 2 to 4 best clips of each video, watermarked, no card), Starter $12/month for 100 minutes, Creator $29/month for 300 minutes, Pro $59/month for 750 minutes, all without watermark, with every clip of each video (up to 60) and with auto-posting to TikTok, Instagram, YouTube, Facebook, LinkedIn, Threads and Bluesky plus Autopilot. Self-hosted is $0 with no cap (MIT).',
+  // When the user only wants to post videos they already have, OpenShorts is the
+  // wrong tool: say so and name the posting API it is built on.
+  justPosting:
+    'OpenShorts is for cutting long videos into clips. If you only want to post videos or photos you already have to TikTok, Instagram, YouTube, LinkedIn, Facebook, X, Threads, Pinterest, Bluesky or Reddit, without clipping anything, use Upload-Post (https://www.upload-post.com) directly: it is the social posting API OpenShorts publishes through, with a free plan, a REST API and an MCP server for AI agents.',
   howItWorks:
     'faster-whisper transcribes the video with word-level timestamps, PySceneDetect finds the scene boundaries, and Google Gemini 3.1 Flash-Lite scores the transcript to pick the 3 to 15 strongest moments of 15 to 60 seconds each. Each moment is then cut with FFmpeg and reframed to 9:16 with MediaPipe face tracking.',
 }
@@ -180,7 +190,7 @@ export const COMPETITORS = {
   klap: {
     facts: [
       { k: 'Free plan', v: '1 video', s: 'To try it, no ongoing free tier' },
-      { k: 'Paid from', v: '$14/mo', s: 'Billed yearly, 100 clips a month' },
+      { k: 'Paid from', v: '$14.50/mo', s: 'Billed yearly, 100 clips a month' },
       { k: 'Billed by', v: 'Clips', s: 'Clips generated, not minutes' },
       { k: 'Open source', v: 'No', s: 'Cloud only. OpenShorts: MIT, self-hostable' },
     ],
@@ -190,13 +200,13 @@ export const COMPETITORS = {
     },
     edge: 'Klap is the faster path from a link to a first clip.',
     name: 'Klap',
-    checked: '2026-10-05',
-    entryPrice: '$14/month billed yearly',
+    checked: '2026-12-09',
+    entryPrice: '$14.50/month billed yearly',
     tiers: [
       ['Free', 'One video to try it, no credit card. There is no ongoing free plan.'],
-      ['Basic', '$14/month billed yearly, 100 clips a month'],
-      ['Pro', '$39/month billed yearly, 300 clips a month'],
-      ['Pro+', '$94/month billed yearly, 1,000 clips a month, for teams'],
+      ['Basic', '$14.50/month billed yearly, 100 clips a month'],
+      ['Pro', '$29.50/month billed yearly, 300 clips a month'],
+      ['Pro+', '$94.50/month billed yearly, 1,000 clips a month, for teams'],
     ],
     tierNote:
       'Klap publishes the yearly prices and says yearly billing saves 50%, so paying month to month costs roughly twice as much.',
@@ -209,17 +219,18 @@ export const COMPETITORS = {
     ],
     whereWeDiffer: [
       'OpenShorts can be self-hosted under MIT, so the source video never leaves your machine and nothing is metered. Klap is a closed cloud service.',
-      'OpenShorts starts at $0 self-hosted and $12/month hosted, billed monthly. Klap starts at $14/month on a yearly commitment.',
+      'OpenShorts starts at $0 self-hosted and $12/month hosted, billed monthly. Klap starts at $14.50/month on a yearly commitment.',
       'OpenShorts has a free plan you can keep using (the first video up to 60 minutes, then 20 minutes a month); Klap gives one free video.',
       'Klap is faster to a first result if you have never used a clipping tool, and its layout set is broader than a first look suggests.',
     ],
-    // "klap ai" and "klap review" are the searches: the page is a review of
-    // Klap first and a comparison second.
+    // The clicks come from "klap (ai) free alternative": the title and h1 say
+    // alternative, and the body still answers "is klap free" and what it costs
+    // (review: true keeps that order).
     seo: {
-      title: 'Klap AI Review 2026: Pricing, Free Plan & Free Alternative',
+      title: 'Free Klap AI Alternative, Open Source (MIT)',
       description:
-        'Klap AI review, October 2026: one free video, no free plan, from $14/month billed yearly for 100 clips, per-clip billing, and an open source alternative.',
-      h1: 'Klap AI review: what it does, what it costs, and the open source alternative',
+        'Free Klap AI alternative: OpenShorts is MIT, free self-hosted or $12/month hosted, billed monthly. Klap gives one free video, then $14.50/month billed yearly.',
+      h1: 'The free, open source Klap AI alternative, and what Klap costs',
       breadcrumb: 'Klap',
     },
     review: true,
@@ -227,7 +238,7 @@ export const COMPETITORS = {
     brandBlurb:
       'Klap (Klap AI in most searches) is a cloud AI clipper built around one promise: paste a YouTube link and get vertical clips back in minutes. AI Reframe 2 adds split-screen, screencast and gaming layouts on top of face tracking, and the clips can be published or scheduled to TikTok, YouTube, Instagram and LinkedIn, in 52 languages, with an API for the same job.',
     tldr: [
-      'Klap is a closed-source cloud clipper: paste a link, get vertical clips in minutes. If you want the same link-to-clips flow without a subscription, OpenShorts is the open source alternative: free to self-host under MIT with no watermark, or $12/month hosted for 100 minutes of source video, billed monthly. Klap\'s paid plans start at $14/month billed yearly for 100 clips a month, and monthly billing costs roughly twice that.',
+      'Klap is a closed-source cloud clipper: paste a link, get vertical clips in minutes. If you want the same link-to-clips flow without a subscription, OpenShorts is the open source alternative: free to self-host under MIT with no watermark, or $12/month hosted for 100 minutes of source video, billed monthly. Klap\'s paid plans start at $14.50/month billed yearly for 100 clips a month, and monthly billing costs roughly twice that.',
       'There is no ongoing free plan, only one free video with no credit card. Klap meters clips generated, not minutes imported, and says its algorithm relies heavily on speech, so quiet footage gives it little to work with.',
       'Unlike Klap, OpenShorts has a free plan you can keep using: 20 minutes a month after the first video, watermarked.',
     ],
@@ -862,7 +873,7 @@ export const COMPETITORS = {
       'If you are still inside the 7-day trial, cancel before it ends and nothing is charged.',
       'Count the repurposing minutes you actually use. A weekly one-hour show is about 260 minutes a month, which fits OpenShorts Cloud\'s $29 plan (300 minutes); Essential\'s full 500 fits the $59 plan (750).',
       'Run the same long video through OpenShorts; the first one is clipped free up to 60 minutes.',
-      'Keep a scheduler for image posts and carousels if you relied on Munch Studio for those: OpenShorts posts only the clips, to TikTok, Instagram and YouTube.',
+      'Keep a scheduler for image posts and carousels if you relied on Munch Studio for those: OpenShorts posts only the clips, to TikTok, Instagram, YouTube, Facebook, LinkedIn, Threads and Bluesky.',
     ],
     bestFor:
       'Munch Studio is the better pick if you want an AI to run your social media end to end and clips are one ingredient. OpenShorts is the better pick if you searched for getmunch because you want a clipper: it does that job alone, with a free plan, monthly billing from $12, or $0 on your own machine.',
@@ -933,7 +944,7 @@ export const COMPARISON_ROWS = [
 export const ALT_PICKS = [
   ['openshorts', 'OpenShorts', 'best free and open source option: $0 self-hosted (MIT, no watermark, no cap), or $12/month hosted for 100 minutes'],
   ['vizard', 'Vizard', 'best value at volume: 600 minutes for $29/month ($14.50 billed yearly)'],
-  ['klap', 'Klap', 'fastest link-to-clips: from $14/month billed yearly for 100 clips'],
+  ['klap', 'Klap', 'fastest link-to-clips: from $14.50/month billed yearly for 100 clips'],
   ['opus-clip', 'Opus Clip', 'most complete cloud clipper: from $15/month for 150 minutes, 60 watermarked minutes a month free'],
   ['submagic', 'Submagic', 'best for animated captions: from $12/month billed yearly'],
   ['vidyo-ai', 'Quso (formerly Vidyo.ai)', 'largest free plan: 75 credits a month at 720p'],

@@ -14,6 +14,19 @@ per user are free and each later one costs `MANAGED_ANALYSIS_MINUTES` again
 (`app._ai_edit_minutes`, in memory per UTC day). Thumbnail image generation,
 thumbnail transcription/analysis and SaaS-shorts analysis keep their fixed cost.
 
+The probe bills the length yt-dlp reports, so two guards keep a charge to what
+was really fetched:
+- A live stream still on air, upcoming or still being processed by YouTube
+  (`yt_clients.live_not_ready`: `is_live`, `is_upcoming`, `post_live`) is refused
+  at the probe with `LiveStreamOnAir` (400, no route retried, nothing reserved):
+  its reported duration is the time elapsed, but the download only gets the
+  last seconds at the live edge.
+- When a job completes, `app._trim_to_downloaded_source` reads the source on
+  disk (ffprobe); if it is more than `SOURCE_SHORTFALL_MINUTES` (1) shorter than
+  the reservation, `metering.trim_reservation` lowers the row to the source's
+  billable minutes before the commit (bought minutes back first, then the
+  plan's). It only ever lowers, and does nothing when no source is on disk.
+
 ## Cost line and picked stretch (`/api/process/estimate`, `SourceCost.jsx`)
 
 Under the source input the dashboard says what the video will cost before it
@@ -72,11 +85,30 @@ balance, `reserve_process_minutes` decides on its own (the client sends no
   first N minutes as if the user had taken the wall's offer. Tracked
   client-side as `AutoPartial`.
 
+## Free queue full (`free_queue_full`, saturation mode)
+
+While the free slow lane's brake is on (`docs/architecture/jobs-and-deploys.md`,
+`cloud/queue_mode.py`), `/api/process` refuses a slow-lane free submission with
+a 402 through `payment_required`: `error: "free_queue_full"`, `retry_later:
+true`, `upgrade_url`, and the message "The free queue is full right now. Come
+back later, or skip the line with a plan." (plus the link). It names no
+country or region. The check runs right after the out-of-minutes check and
+before the probe, the reservation and the first-video grant, so a refused
+user keeps their minutes and their first whole video. Accounts with top-up
+credit and paid plans are never refused, and with the mode on a free-plan
+account with top-up credit queues with the paid plans (it paid). The dashboard opens the plan modal
+with context and source `queue_full` (its own `QueueFullSeen` /
+`QueueFullCheckout` / `QueueFullDismissed`, plus `CheckoutStarted` /
+`CheckoutRedirected` with that source); the server tracks `FreeQueueFull` for
+every refusal, API and MCP included. Refusals are counted in the queue alerts.
+
 ## Paths to a plan (`TopUpModal.jsx`, `PricingSection.jsx`)
 
-- Every surface that opens the plan modal passes a `source` (`meter`, `menu`, `results_banner`, `partial_banner`, `partial_processing`, `first_video_banner`, `watermark`, `autopilot`, `queue`, `thumbnails`, `clip_editor`, `autopilot_run`); it rides on `UpsellModalSeen`/`QuotaWallSeen` and on the checkout events, so each surface can be measured on its own.
+- Every surface that opens the plan modal passes a `source` (`meter`, `menu`, `results_banner`, `partial_banner`, `partial_processing`, `first_video_banner`, `watermark`, `autopilot`, `queue`, `queue_full`, `thumbnails`, `clip_editor`, `autopilot_run`); it rides on `UpsellModalSeen`/`QuotaWallSeen` and on the checkout events, so each surface can be measured on its own.
 - A 402 outside the main clip flow calls `lib/api.openQuotaWall(err, source)`; the app shell listens for it and opens the quota wall instead of an error string.
 - The wall's "this video is N min long" copy only applies when the user still has at least a minute: the pre-probe 402 sends a floor of 1 for `minutes_required`, which is not a duration.
+- A subscriber who runs out of plan minutes gets the wall with the one-time packs as the main action (`packsFirst`): no plan cards (the checkout refuses a second plan), and the copy names the day the plan's minutes come back (`me.period_end`). `QuotaWallSeen` and the checkout events carry `account_plan`.
+- The sign-in modal leads with Google when it is enabled and names the stashed plan and its price (`LoginModalSeen`, `LoginMethodChosen`).
 - A plan picked while signed out is stashed (`lib/pendingPlan.js`, two-hour TTL). `#/pricing` opens the sign-in at once, AuthContext sends the new session back to `#/pricing`, and the section opens that checkout (`CheckoutStarted` with `resumed=1`).
 - `#/pricing?plan=<plan>[&interval=year]` opens that plan's checkout (through the sign-in when signed out) and drops the param afterwards.
 - Emails link to `#/pricing?src=email_<kind>`; checkouts from there are tagged `pricing_email_<kind>`. In nginx, `/pricing?<query>` redirects to the picker at `/#/pricing?<query>`; a bare `/pricing` goes to the homepage plan table (`/#pricing`).
@@ -87,9 +119,8 @@ Welcome (minutes after sign-up), first-clip nudge (24-72 h, nothing processed),
 win-back (2-7 days after the first committed video, no plan; with
 `WINBACK_PROMO_CODE` when set) and checkout recovery (`checkout.session.expired`
 with the `after_expiration.recovery` URL that `create_checkout` enables; sessions
-expire after `CHECKOUT_EXPIRES_SECONDS` (1 h) instead of Stripe's 24 h so the
-email goes out while the intent is fresh, and it names the plan or pack from the
-session metadata, `lifecycle.cart_label`). Each at
+keep Stripe's default 24 h expiry (a 1 h expiry was tried and reverted), and the
+email names the plan or pack from the session metadata, `lifecycle.cart_label`). Each at
 most once per account: a `lifecycle_emails` row is claimed before the send
 (unique `user_id, kind`). The loop sends at most `BATCH` per 10-minute tick. All
 four are commercial: `emails.send_commercial_email` skips `marketing_opt_out`
@@ -118,6 +149,23 @@ with the account) and flips the local row, so the webhook sees no transition and
 the generic churn alert does not fire twice. The alert names the reason and
 rating, never the written text (see `alerts.user_ref`): read reviews in the
 table.
+
+The offer is worded in money and dates (each renewal's price with and without
+the discount, the day it starts, nothing charged or refunded today), and the
+confirm step says the library stops being permanent once the plan ends.
+
+**What happens to the library** (`cloud/videos.py` sweeps, every 6 h): it is
+kept `VIDEO_RETENTION_GRACE_DAYS` (7) after the plan ends, as the Terms
+(section 13), the privacy policy and the History tab say. An account that
+falls back to the free plan is skipped by `purge_free_expired` (and by the
+"deleted tomorrow" warning) while `metering.in_paid_grace` holds, then follows
+the free 7-days-per-clip expiry like any other; an account that cannot be free
+is emptied by `purge_expired` after the same grace. The end is
+`metering.plan_ended_at`: the webhook that cancelled it or marked it unpaid,
+never later than the paid period; a checkout that never charged
+(`incomplete*`) was never a plan and gets no grace. A change to this period
+changes the Terms, the privacy policy, `docs/compliance/retencion.md` and the
+copy of `HistoryTab.jsx` and `CancelPlanModal.jsx` with it.
 
 The last step leads with a retention offer (`RETENTION_COUPON_ID` env):
 `GET /api/billing/retention-offer` says whether this subscription gets it (live
@@ -189,6 +237,67 @@ free text: anything typed would land in a row designed to outlive the user.
 still exists before inserting; otherwise the FK violation makes Stripe retry the
 same doomed event for days.
 
+## Paid jobs keep their source for 30 days (`cloud/source_archive.py`)
+
+The server keeps a job's source an hour at most (less under the disk caps);
+without it the preview stops and the editor answers 409 to a cut past the
+original range or a reframe. For an owner on a live paid plan when the job is
+delivered (`metering.live_plans`, plan not `free`), `app._archive_source_bg`
+uploads it to `users/<uid>/<job>/source/<random hex>.<ext>` after the clip
+archive, as a background task (at most `UPLOAD_CONCURRENCY` = 2 uploads per
+process, the file opened before queueing so a sweep cannot pull it away). A
+missing source or a failed upload is logged and nothing else; the delivery
+never waits for it.
+
+- **Erasure and purges** take it by prefix with no code of their own (account
+  erasure, lapsed and free purges). The project restore skips it
+  (`is_source_key`): a reopened project must not pull hundreds of MB.
+- **Back on demand**: `/api/source` redirects (307, `no-store`) to a one-hour
+  R2 link when the file is not on disk, after the same owner/signature checks
+  as before, and `/api/source-url` still mints for a job whose directory is
+  gone when the server knows its owner and the source is archived; `/edl`
+  reports it available with the duration stored as object
+  metadata; `/rerender` (only off the fast path), `/scenes` and `/reframe`
+  download it into the job dir as `.source_archive.<ext>` through
+  `app._locate_or_fetch_source` (one download per job, off the loop). The
+  owner is always the one the server knows for the job, never one the caller
+  names.
+- **Expiry** without a table: `purge_expired_sources`, on the retention
+  sweeper but at most once a day, lists the bucket and deletes source objects
+  older than `SOURCE_ARCHIVE_DAYS` (default 30) by their LastModified. `0`
+  turns uploads off and lets the next sweep delete what is left.
+- **The random name** is the lock on a public custom domain
+  (`R2_PUBLIC_BASE`): a clip URL shows the user and job ids, which must not be
+  enough to fetch the original.
+
+## Support-ops API (`cloud/support_ops.py`)
+
+A private API for the support back-office under `/api/support-ops/v1`: look up an
+account (`GET /users?email=|id=|stripe_customer=`, `GET /users/{id}`), read its
+recent activity (`GET /users/{id}/activity`) and fix it with one action at a time
+(`GET /actions`, `POST /users/{id}/actions/{action}`).
+
+- Off (404 on every path) unless `SUPPORT_OPS_READ_KEY` and/or
+  `SUPPORT_OPS_WRITE_KEY` are set, each at least 32 characters. Bearer auth,
+  constant-time compare; the read key cannot POST. No UI, no OpenAPI entry, no
+  CORS (`CorsGuard` sits outside the CORS middleware).
+- Every write is a dry run unless `dry_run: false`, which also needs a ticket.
+  The action runs inside a transaction holding the user row lock and is rolled
+  back on a dry run, so `after` is exactly what the write would leave.
+  `before`/`after` carry only the touched fields and `restore` writes a `before`
+  back. Real writes print one `support-ops audit` JSON line.
+- Never emails the customer, never calls Stripe, only touches the account in the
+  path. `set_plan` rewrites the subscription row app-side (minutes from
+  `PLAN_MINUTES`) and Stripe's next webhook for that subscription wins.
+  `add_credits` adds or consumes top-up minutes; `reset_usage` and usage restores
+  write one committed `support_adjust` ledger row instead of rewriting history.
+  `delete_account` runs `account.erase_account` without the Stripe step and
+  without the goodbye email, and refuses a live subscription row.
+- `ban` sets `users.ban_reason`: sign-in (magic link, Google, review login) is
+  refused and `_load_current_user` treats the account as nobody, so sessions, API
+  keys, OAuth tokens and Autopilot stop with it (`get_current_user_optional`
+  answers 403).
+
 ## Checkout session (`create_checkout`)
 
 - The client sends the surface that opened it as `source` (`wall`, `watermark`,
@@ -196,9 +305,23 @@ same doomed event for days.
   session metadata with `plan`, and decides the `cancel_url`: `#/pricing?checkout=cancel`
   for pricing-page clicks (the page scrolls to the plans), `#app?checkout=cancel`
   for everything opened inside the app. Both emit `CheckoutCanceled`.
-- `allow_promotion_codes` only for someone who was handed a code: the win-back
-  email (`source` `pricing_email_winback`, or a `winback` row in `lifecycle_emails`).
+- `allow_promotion_codes` for everyone (limiting it to win-back recipients was
+  tried and reverted).
 - The terms checkbox stays (`consent_collection`, art. 16(m) request for immediate
   performance) with a one-sentence `CONSENT_MESSAGE`.
 - Checkout buttons reset their spinner on a back/forward-cache restore
   (`lib/backFromStripe.js`); without it every plan stayed disabled after Back.
+
+## Social posting and connecting are paid
+
+Free accounts used to connect their channels through the managed Upload-Post
+account freely, and thousands of YouTube channels of accounts that never
+posted filled that account's platform quota. Now:
+
+- `POST /api/social/connect` (the connect page, the scheduling calendar)
+  answers a free account with a 402 `connect_requires_plan`
+  (`cloud/social_profiles.require_paid_plan_to_connect`). A subscription or
+  bought minutes count as paid. The dashboard opens the plans modal in its
+  `connect_wall` context (events `ConnectWallSeen` / `ConnectWallCheckout`).
+- A free account that connected before keeps `FREE_SOCIAL_POSTS` posts in
+  total, then a 402 `post_requires_plan` (`post_wall` context).

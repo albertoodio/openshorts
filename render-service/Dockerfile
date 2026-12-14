@@ -1,4 +1,6 @@
-FROM node:22-bookworm-slim
+# Base images are pinned by digest (@sha256): the tag is only a label.
+# To update one: docker buildx imagetools inspect <tag> and paste the new digest.
+FROM node:22-bookworm-slim@sha256:e9f565d32859f0cbfb52125eafe8be39390f24dac302dc3cdf566e8ba3ab21ee
 
 # Install Chromium and FFmpeg for Remotion rendering
 RUN apt-get update && \
@@ -13,7 +15,7 @@ WORKDIR /app
 
 # Copy render service source
 COPY render-service/package.json render-service/package-lock.json ./
-RUN npm ci
+RUN npm ci --no-audit --no-fund
 
 COPY render-service/tsconfig.json ./
 COPY render-service/src/ ./src/
@@ -25,7 +27,7 @@ COPY remotion/src/ /app/remotion/src/
 COPY remotion/public/ /app/remotion/public/
 
 # Install remotion deps
-RUN cd /app/remotion && npm ci
+RUN cd /app/remotion && npm ci --no-audit --no-fund
 
 # Build TypeScript
 RUN npm run build

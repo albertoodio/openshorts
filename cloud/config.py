@@ -23,7 +23,7 @@ def is_enabled() -> bool:
 # AUTHORITATIVE quota source (not Stripe price metadata, which a dashboard edit
 # could change). Plan name is resolved from the Stripe price; minutes from here.
 PLAN_MINUTES = {
-    "starter": 100,
+    "starter": 150,
     "creator": 300,
     "pro": 750,
 }
@@ -127,7 +127,13 @@ PARTIAL_MIN_MINUTES = 5
 # Longer first videos, and every later one past the balance, are clipped to
 # the first N minutes automatically instead of hitting the wall.
 # 0 disables the grant.
-FIRST_VIDEO_MAX_MINUTES = 60
+FIRST_VIDEO_MAX_MINUTES = int(os.environ.get("FIRST_VIDEO_MAX_MINUTES", "30"))
+# Slow-lane countries get a tighter first-video cap to protect GPU capacity.
+SLOW_LANE_FIRST_VIDEO_MAX_MINUTES = int(os.environ.get("SLOW_LANE_FIRST_VIDEO_MAX_MINUTES", "15"))
+# Free accounts can download up to this many clips per job before upgrading.
+FREE_DOWNLOAD_LIMIT_PER_JOB = int(os.environ.get("FREE_DOWNLOAD_LIMIT_PER_JOB", "2"))
+# Monthly paid minute rollover cap (multiplier of monthly plan allowance, e.g. 2 = up to 1x rollover).
+ROLLOVER_MAX_MULTIPLIER = int(os.environ.get("ROLLOVER_MAX_MULTIPLIER", "2"))
 # ...and once per client IP in this many days, whatever the account: a pile of
 # Google accounts from one network gets one whole first video, and the rest
 # fall back to the first-N-minutes cut. The IP is kept only as an HMAC
@@ -261,9 +267,10 @@ THUMBNAIL_CONVERSATION_MAX_TURNS = _env_int("THUMBNAIL_CONVERSATION_MAX_TURNS", 
 DESCRIBE_TRANSCRIPT_MAX_CHARS = _env_int("DESCRIBE_TRANSCRIPT_MAX_CHARS", 200000)
 
 # Social posting through the managed Upload-Post account: posts per user and
-# hour (a scheduled week is one post per clip), and per day on the free plan.
+# hour (a scheduled week is one post per clip). Posting is part of the paid
+# plans; a free account gets this many posts in total to try it.
 SOCIAL_POSTS_PER_HOUR = _env_int("SOCIAL_POSTS_PER_HOUR", 60)
-SOCIAL_POSTS_PER_DAY_FREE = _env_int("SOCIAL_POSTS_PER_DAY_FREE", 30)
+FREE_SOCIAL_POSTS = _env_int("FREE_SOCIAL_POSTS", 3)
 
 # Agent upload slots (POST /api/uploads) a user may hold open at once.
 MAX_PENDING_UPLOADS_PER_USER = _env_int("MAX_PENDING_UPLOADS_PER_USER", 5)
@@ -464,6 +471,12 @@ class Settings:
 
 # Days a user's videos survive after their subscription ends (grace period).
 VIDEO_RETENTION_GRACE_DAYS = 7
+
+# Days a paid job's source video stays in R2 after its upload
+# (cloud/source_archive.py), so the editor can still extend a cut or reframe and
+# the source preview still plays once the server copy has aged out. 0 turns the
+# archive off, and the next sweep then deletes whatever is still stored.
+SOURCE_ARCHIVE_DAYS = max(0, _env_int("SOURCE_ARCHIVE_DAYS", 30))
 
 # How long the erasure log (cloud/models.AccountDeletion) is kept. Matches the
 # "rights declarations and related logs: up to 5 years" line in the privacy

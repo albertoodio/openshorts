@@ -52,7 +52,7 @@ export function isEEAVisitor() {
 
 export function refineGeo() {
   if (typeof window === "undefined" || typeof window.fetch !== "function") return;
-  try { if (window.localStorage.getItem(GEO_KEY)) return; } catch (e) { /* storage blocked */ }
+  try { if (window.localStorage.getItem(GEO_KEY)) return; } catch (e) { /* storage blocked: fetch again */ }
   fetch("/cdn-cgi/trace", { cache: "no-store" })
     .then((r) => (r.ok ? r.text() : ""))
     .then((t) => {

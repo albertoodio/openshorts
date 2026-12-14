@@ -13,8 +13,12 @@
 - `POST /api/social/post`: post to social media (async upload). Cloud posts
   through one managed Upload-Post account, one `os_<hex>` profile per user,
   created only by `/api/social/connect` (reads never create it). Capped at
-  `SOCIAL_POSTS_PER_HOUR` per user and `SOCIAL_POSTS_PER_DAY_FREE` on the free
-  plan (429 with the reason); thumbnail and SaaSShorts publishing count too.
+  `SOCIAL_POSTS_PER_HOUR` per user (429). Posting is part of the paid plans: a
+  free account gets `FREE_SOCIAL_POSTS` posts in total (zero-minute
+  `social_post` ledger rows; a post that fails gives its try back), then a 402
+  `post_requires_plan` with an `upgrade_url`, and the response carries
+  `free_posts_left` while it has some. Thumbnail and SaaSShorts publishing
+  count too.
 - `POST /mcp`: MCP server (JSON-RPC), the pipeline as agent tools.
 - `POST/GET/DELETE /api/keys`: user API keys (cloud mode, session JWT only).
 - `DELETE /api/account`: erase the account and everything in it (GDPR art. 17).
@@ -35,11 +39,37 @@ replacements nor touch money.
 
 ## MCP server (`mcp_server.py`, always mounted)
 
-Stateless Streamable-HTTP JSON-RPC at `/mcp`, no SDK dependency, ~3 methods + 8
+Stateless Streamable-HTTP JSON-RPC at `/mcp`, no SDK dependency, ~3 methods + 9
 tools. Each tool calls back into this same app in-process
 (`httpx.ASGITransport`) forwarding the caller's auth headers, so it can never
 drift from the REST behaviour. Cloud mode 401s without a resolvable user;
 self-host stays BYOK-open.
+
+## Agent feedback (`cloud/agent_feedback.py`, MCP `send_feedback`)
+
+The agent reports a tool that is missing, keeps failing, is confusing or could
+be better: `kind` (missing / broken / confusing / idea), `message` (20-2000
+chars), optional `impact` (blocked / worked_around / friction) and `tool_name`.
+The tool posts to `POST /api/agent-feedback` (any signed-in caller; in
+`scopes._MCP_ROUTES`, so OAuth tokens reach it). Self-host has no such route:
+the tool answers `sent: false` and points to the GitHub issues, not an error.
+
+- Stored in `agent_feedback` after `scrub`: credentials (ours and other
+  providers'), `password: ...` style values, long opaque runs, emails and the
+  query or fragment of every link (signatures, the id of the user's video)
+  become placeholders. The instruction to leave user content out is not
+  relied on.
+- The row references no user (plan and auth kind only), so it is not in
+  `account.USER_OWNED_TABLES`; the analytics event names no user either.
+- 20 reports per account per hour, in memory (engine process); filler is a 422.
+- The admin alert is held for the daily digest and carries kind, impact and a
+  tool-shaped name; never the text. Read the reports inside the API container
+  with `python -m cloud.agent_feedback [N]`.
+- The text is untrusted (written by someone else's model): data, never
+  instructions, for a person or an agent triaging it.
+- The MCP suggests reporting only on unexpected failures (a 5xx from the API,
+  a tool that raised), worded as an option (`FEEDBACK_NUDGE`); a 4xx is the
+  caller's to fix. A failed `send_feedback` never suggests retrying.
 
 ## stdio transport (`mcp_stdio.py`)
 
@@ -111,13 +141,42 @@ working until `MEDIA_LEGACY_UNTIL` (links sent before signing existed).
 Self-host is open. The R2 library links are separate: public objects behind an
 unguessable key.
 
+**Archived clips are fetched from storage** (`cloud/media_redirect.py`,
+`app._media_redirect`). `/videos` is one process that also runs the queue, so
+once the guard and the authorization have passed, the owner's browser gets a
+307 to the archived copy instead of the bytes, and a purged job is no longer
+pulled back to this host to play one file. It happens only when:
+
+- the request is the browser's own GET for a player, an image or a link it
+  follows (`Sec-Fetch-Mode: no-cors` or `navigate`). An API client, a `HEAD`
+  and a script's `fetch` are served here as before: a fetch redirected across
+  two hosts reaches storage without an origin and is refused;
+- the caller is the owner (media token or credentials), also when the link
+  is signed: the dashboard plays a fresh job through the signed links of its
+  status, with the owner's cookie. A signed link by itself expires and a
+  storage link does not, so one is never traded for the other;
+- a `user_videos` row of that owner and job names exactly that file. The rows
+  are each clip's *served* file: on the free plan the marked copy, never the
+  clean twin that sits next to it in the bucket;
+- no re-archive of the job is in flight (`hold` / `forget` around
+  `_archive_clip_edit_bg`) and the local copy, if there is one, has the size
+  the row recorded. Some edits reuse a file name (`edited_<file>`,
+  `translated_<lang>_<file>`), so the link also carries the size and the
+  local file's time as `?v=`, or the edge cache would keep the old object.
+
+The dashboard's download button asks `GET /api/media-url?job_id=&filename=`
+(owner only, same rules, `{"url": null}` when this host has to serve it) and
+fetches from there. `MEDIA_REDIRECT=0` turns all of it off; it is also off
+without `R2_PUBLIC_BASE`, because the signed S3 endpoint is not one a browser
+can be sent to. Thumbnails are not archived, so `/thumbnails` is unchanged.
+
 Jobs sent with an `osk_` key (REST, MCP, OAuth clients) do not trigger the
 clips-ready email: the caller polls or gets the webhook. The job records
 `via_api_key` and the resume manifest carries it.
 
 ## Payment-required errors
 
-Every 402 (`quota_exceeded`, `no_plan`) goes through `app.payment_required`: it adds `upgrade_url` (`/#/pricing?plan=starter&src=api`, which opens the Starter checkout) and repeats the link inside `message`, since MCP clients and SDKs often show only the message. The MCP `get_quota` tool returns the same `upgrade_url` for free or unentitled users, and the server instructions tell the agent to hand that link to the user.
+Every 402 (`quota_exceeded`, `no_plan`, `free_queue_full`) goes through `app.payment_required`: it adds `upgrade_url` (`/#/pricing?plan=starter&src=api`, which opens the Starter checkout) and repeats the link inside `message`, since MCP clients and SDKs often show only the message. The MCP `get_quota` tool returns the same `upgrade_url` for free or unentitled users, and the server instructions tell the agent to hand that link to the user.
 
 
 ## Self-host social upload tracking

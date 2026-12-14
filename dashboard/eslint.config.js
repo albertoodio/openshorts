@@ -5,8 +5,8 @@ import reactRefresh from 'eslint-plugin-react-refresh'
 import { defineConfig, globalIgnores } from 'eslint/config'
 
 export default defineConfig([
-  // Serve the vendored, minified OpenPanel SDK unchanged.
-  globalIgnores(['dist', 'public/op1.js']),
+  // public/ holds vendored, minified third-party scripts (OpenPanel's op1.js).
+  globalIgnores(['dist', 'public']),
   {
     files: ['**/*.{js,jsx}'],
     extends: [
@@ -28,7 +28,9 @@ export default defineConfig([
       // house style for best-effort localStorage and fetch calls. Uppercase
       // argument bindings may be React components referenced only by JSX.
       'no-unused-vars': ['error', {
-        varsIgnorePattern: '^[A-Z_]', argsIgnorePattern: '^[A-Z_]', caughtErrors: 'none',
+        // A capitalised destructured arg (`{ icon: Icon }`) is a component used
+        // as JSX, which this config's core rule does not see.
+        varsIgnorePattern: '^[A-Z_]', argsIgnorePattern: '^(_|[A-Z])', caughtErrors: 'none',
       }],
       // Contexts and modals export a hook or a constant next to the component.
       'react-refresh/only-export-components': ['error', { allowConstantExport: true }],

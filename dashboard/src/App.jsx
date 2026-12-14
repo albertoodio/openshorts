@@ -2,9 +2,11 @@ import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { Upload, Sparkles, Youtube, Instagram, Share2, ChevronDown, Check, Activity, LayoutDashboard, Settings, Plus, History, X, Terminal, Shield, LayoutGrid, Image, Globe, RotateCcw, Calendar, AlertTriangle, KeyRound, Bot, Users, Smartphone, ExternalLink, Copy, CheckCircle2, Mail, Loader2, Download, Menu, Lock, Rocket } from 'lucide-react';
 import KeyInput from './components/KeyInput';
 import MediaInput from './components/MediaInput';
+import DemoSamplesShowcase from './components/DemoSamplesShowcase';
 import McpConnectCard from './components/McpConnectCard';
 import ResultCard from './components/ResultCard';
 import ProcessingAnimation from './components/ProcessingAnimation';
+import { clipProgress, FREE_CLIPS_PER_VIDEO, FREE_CLIPS_QUIET, MAX_CLIPS_PER_VIDEO } from './lib/clipProgress';
 // import Gallery from './components/Gallery';
 import ThumbnailStudio from './components/ThumbnailStudio';
 import SaaShortsTab from './components/SaaShortsTab';
@@ -14,6 +16,7 @@ import ClipEditor from './components/ClipEditor';
 import ReframeEditor from './components/ReframeEditor';
 import UsageMeter from './components/UsageMeter';
 import TopUpModal from './components/TopUpModal';
+import BillingNotice from './components/BillingNotice';
 import WatermarkModal, { watermarkNoticeDismissed } from './components/WatermarkModal';
 import { getApiUrl } from './config';
 import StarBanner from './components/StarBanner';
@@ -29,9 +32,13 @@ import AutopilotTab from './components/AutopilotTab';
 import ProfileMenu from './components/ProfileMenu';
 import Modal from './components/ui/Modal';
 import { useAuth } from './contexts/AuthContext';
-import { apiFetch, apiJson, QuotaError, QUOTA_WALL_EVENT } from './lib/api';
+import { apiFetch, apiJson, QuotaError, QUOTA_WALL_EVENT, openQuotaWall } from './lib/api';
+import { SOCIAL_PLATFORMS } from './lib/socialPlatforms';
 import { track } from './lib/analytics';
 import { forgetBrowserCredentials, persistBrowserCredential } from './lib/browser-credentials';
+import { readConnectReturn, stripConnectReturn } from './lib/connectReturn';
+import { rememberTabAfterLogin } from './lib/tabAfterLogin';
+import { JobPollError, pollFailureAction } from './lib/jobPoll';
 
 // Reversible obfuscation for browser persistence; this does not protect a
 // key from someone who can access this browser profile.
@@ -140,6 +147,9 @@ const formatRetention = (seconds) => {
   return `${Math.max(1, Math.round(seconds / 60))} min`;
 };
 
+// TikTok, Instagram and YouTube have their own icons above; the rest come from the shared list.
+const EXTRA_NETWORKS = SOCIAL_PLATFORMS.slice(3);
+
 const ProfileNetworkIcons = ({ profile, size = 12 }) => (
   <span className="flex items-center gap-1.5">
     <span className={profile?.connected?.includes('tiktok') ? 'text-ink' : 'text-muted opacity-40'}>
@@ -151,6 +161,11 @@ const ProfileNetworkIcons = ({ profile, size = 12 }) => (
     <span className={profile?.connected?.includes('youtube') ? 'text-ink' : 'text-muted opacity-40'}>
       <Youtube size={size} />
     </span>
+    {EXTRA_NETWORKS.map((p) => (
+      <span key={p.value} className={profile?.connected?.includes(p.value) ? 'text-ink' : 'text-muted opacity-40'}>
+        <p.Icon size={size} />
+      </span>
+    ))}
   </span>
 );
 
@@ -217,6 +232,11 @@ const UserProfileSelector = ({ profiles, selectedUserId, onSelect, onConnect }) 
                       <div className={`flex items-center gap-1 ${profile.connected.includes('youtube') ? 'text-ink2' : 'text-muted opacity-40'}`}>
                         <Youtube size={10} />
                       </div>
+                      {EXTRA_NETWORKS.map((p) => (
+                        <div key={p.value} className={`flex items-center gap-1 ${profile.connected.includes(p.value) ? 'text-ink2' : 'text-muted opacity-40'}`}>
+                          <p.Icon size={10} />
+                        </div>
+                      ))}
                     </div>
                   </div>
                 </div>
@@ -258,19 +278,20 @@ const readableError = (raw) => {
   return text.replace(/^Error:\s*/, '').slice(0, 300) || 'Something went wrong.';
 };
 // Matches the self-host JOB_RETENTION_SECONDS default. A restore whose job was
-// already purged server-side fails gracefully and clears the saved session.
+// already purged server-side (Cloud keeps it 1 h) gets a 404 from the status
+// poll, which clears the saved session (see lib/jobPoll.js).
 const SESSION_MAX_AGE = 86400000; // 24 hours
 
-// Mock polling function
 const pollJob = async (jobId) => {
   const res = await apiFetch(`/api/status/${jobId}`);
-  if (!res.ok) throw new Error('Status check failed');
+  if (!res.ok) throw new JobPollError(res.status);
   return res.json();
 };
 
 function App() {
   // Cloud auth/billing session (inert when billing is disabled).
-  const { billingEnabled, isManaged, isSignedIn, me, plan, refreshMe, jobRetentionSeconds, localLlm, loading: authLoading } = useAuth();
+  const { billingEnabled, isManaged, isSignedIn, me, plan, balance, refreshMe, jobRetentionSeconds, localLlm, loading: authLoading } = useAuth();
+  const isWatermarkFree = Boolean(balance?.watermark_free ?? (plan && plan !== 'free'));
   const [showLogin, setShowLogin] = useState(false);
   const [showTopUp, setShowTopUp] = useState(false);
   // Free plan: "want the watermark off?" once per job, when the clips land.
@@ -287,6 +308,22 @@ function App() {
   const [firstVideoJob, setFirstVideoJob] = useState(false);
   // {position, ahead, eta_seconds} while the job waits in line, else null.
   const [queueInfo, setQueueInfo] = useState(null);
+  // A free video far back in a saturated queue: the server says later
+  // arrivals can still pass it (eta_is_minimum) and its minimum wait is long.
+  // The first seconds of a new video are never this (it enters at the front
+  // of a lane that serves its newest first), so nobody is told "hours" for a
+  // video that starts in ten minutes.
+  const queueSlow = Boolean(billingEnabled && queueInfo && queueInfo.eta_is_minimum
+    && queueInfo.ahead > 0 && queueInfo.eta_seconds >= 20 * 60
+    && !['starter', 'creator', 'pro'].includes(plan));
+  const queueSlowSeenRef = useRef(false);
+  useEffect(() => {
+    if (!queueInfo) { queueSlowSeenRef.current = false; return; }
+    if (queueSlow && !queueSlowSeenRef.current) {
+      queueSlowSeenRef.current = true;
+      track('QueueSlowSeen', { props: { position: String(queueInfo.position) } });
+    }
+  }, [queueSlow, queueInfo]);
   // Why the last job could not start or failed, in plain words (or '').
   const [jobError, setJobError] = useState('');
   // Durable R2 URLs (per clip index) for the current job — used as a fallback when
@@ -367,6 +404,10 @@ function App() {
   const [logs, setLogs] = useState([]);
   // When each server log line arrived (epoch s, parallel to logs), from /api/status.
   const [logTimes, setLogTimes] = useState([]);
+  // Clips picked and finished so far, read from the running job's log, so the
+  // results panel can say "3/5" instead of an open-ended wait.
+  const progress = useMemo(() => clipProgress(logs), [logs]);
+  const clipsMaking = status === 'processing' && progress.total > 0;
   // Collapsed on phones: the log tail is the least useful thing on a 360px
   // screen and it was pushing the actual clips a full scroll down.
   const [logsVisible, setLogsVisible] = useState(() => {
@@ -384,6 +425,8 @@ function App() {
   const [noSource, setNoSource] = useState(false);
 
   const [sessionRecovered, setSessionRecovered] = useState(false);
+  // The job a restored session was polling is no longer on the server.
+  const [jobGone, setJobGone] = useState(false);
   const [showScheduleWeek, setShowScheduleWeek] = useState(false);
   // Clip editor overlay: index of the clip being edited, or null.
   const [editingClip, setEditingClip] = useState(null);
@@ -470,7 +513,15 @@ function App() {
       refreshMe();
       if (meStatus === 'trialing') { setShowTrialUpgrade(true); return; }
       const d = ev.detail || {};
-      setTopUpInfo({ context: 'wall', required: d.required, remaining: d.remaining, source: d.source });
+      if (d.code === 'connect_requires_plan') {
+        // Connecting socials is paid: the plans modal sells posting.
+        setTopUpInfo({ context: 'connect_wall', source: d.source || 'connect_wall', highlight: 'starter' });
+      } else if (d.code === 'post_requires_plan') {
+        // The free posts are used: the plans modal sells posting, not minutes.
+        setTopUpInfo({ context: 'post_wall', source: d.source || 'post_wall', highlight: 'starter' });
+      } else {
+        setTopUpInfo({ context: 'wall', required: d.required, remaining: d.remaining, source: d.source });
+      }
       setShowTopUp(true);
     };
     window.addEventListener(QUOTA_WALL_EVENT, onWall);
@@ -481,7 +532,7 @@ function App() {
   // want the mark off. A beat after the grid renders, so the first thing they
   // see is their clips and not a modal over them.
   useEffect(() => {
-    if (status !== 'complete' || plan !== 'free' || !isManaged || !jobId) return;
+    if (status !== 'complete' || isWatermarkFree || !isManaged || !jobId) return;
     if (!(results?.clips?.length > 0)) return;
     // Not on top of the tutorial's celebrate step: it shows once that closes.
     if (tutorialPhase === 'coach' || tutorialPhase === 'celebrate') return;
@@ -489,19 +540,18 @@ function App() {
     wmNoticedJobRef.current = jobId;
     const t = setTimeout(() => { if (jobIdRef.current === jobId) setShowWmNotice(true); }, 2500);
     return () => clearTimeout(t);
-  }, [status, plan, isManaged, jobId, results?.clips?.length, tutorialPhase]);
+  }, [status, isWatermarkFree, isManaged, jobId, results?.clips?.length, tutorialPhase]);
 
-  // Paying re-points the clips already on screen at their clean twins (the API
-  // does it from the Stripe webhook, a few seconds after the plan flips). Chase
-  // the job result until no served file carries the wm_ prefix, then refresh
-  // the durable map so the players switch to the clean R2 copies too.
+  // Paying (subscription or watermark-free top-up) re-points the clips already
+  // on screen at their clean twins. Chase the job result until no served file
+  // carries the wm_ prefix, then refresh the durable map so players switch too.
   useEffect(() => {
-    if (!isManaged || !jobId || !plan || plan === 'free') return;
+    if (!isManaged || !jobId || !isWatermarkFree) return;
     const isMarked = (c) => /\/wm_[^/]*$/.test(c?.video_url || '');
     if (!(results?.clips || []).some(isMarked)) return;
     let cancelled = false;
     (async () => {
-      for (const delay of [1500, 3000, 6000, 12000, 20000]) {
+      for (const delay of [1500, 3000, 6000, 12000, 20000, 30000, 45000]) {
         await new Promise((r) => setTimeout(r, delay));
         if (cancelled || jobIdRef.current !== jobId) return;
         let data;
@@ -516,7 +566,7 @@ function App() {
     })();
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [plan, isManaged, jobId]);
+  }, [isWatermarkFree, isManaged, jobId]);
 
   const chaseDurableFile = async (index, expectedFile) => {
     const forJob = jobId;
@@ -565,6 +615,7 @@ function App() {
         start: data.start,
         end: data.end,
         recipe: data.recipe,
+        mode: data.mode ?? clips[index].mode,
       };
       return { ...prev, clips };
     });
@@ -588,6 +639,38 @@ function App() {
     handleClipStateChange(index, { activeLayers: null, serverVideoFile: newFile });
   };
 
+  // Whether a job's source video can still be played (a paid job's is kept in
+  // storage for a while; older ones and the free plan's are gone). Asked of a
+  // player of its own: playing it is the only honest test, and a missing
+  // source must leave the panel as it was, not a dead player.
+  const sourcePlayable = async (id) => {
+    try {
+      const res = await apiFetch(`/api/source-url/${id}`);
+      if (!res.ok) return false;
+      const { url } = await res.json();
+      if (!url) return false;
+      return await new Promise((resolve) => {
+        const probe = document.createElement('video');
+        let settled = false;
+        const done = (ok) => {
+          if (settled) return;
+          settled = true;
+          probe.removeAttribute('src');
+          probe.load();
+          resolve(ok);
+        };
+        probe.preload = 'metadata';
+        probe.muted = true;
+        probe.onloadedmetadata = () => done(true);
+        probe.onerror = () => done(false);
+        setTimeout(() => done(false), 15000);
+        probe.src = getApiUrl(url);
+      });
+    } catch {
+      return false;
+    }
+  };
+
   // Reopen an archived project from the History tab: the backend re-downloads
   // its files from R2 into the server's working dir and returns the full state.
   const restoreProject = async (projectJobId) => {
@@ -603,6 +686,13 @@ function App() {
     setQualityGate(null);
     setStatus('complete');
     setActiveTab('dashboard');
+    // The long video comes back next to the clips when it is still there, so
+    // a clip can be checked against it before lengthening or trimming it.
+    sourcePlayable(data.job_id).then((ok) => {
+      if (!ok || jobIdRef.current !== data.job_id) return;
+      setNoSource(false);
+      setProcessingMedia({ type: 'server', payload: `/api/source/${data.job_id}` });
+    });
   };
 
   // Apply one subtitle style to every clip of the job, sequentially.
@@ -821,12 +911,39 @@ function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isManaged, jobId, status, results?.clips?.length]);
 
+  // Read at failure time: the poll effect must not restart when auth settles.
+  const historyAvailableRef = useRef(false);
+  historyAvailableRef.current = billingEnabled && isSignedIn;
+  const handleResetRef = useRef(null);
+
   useEffect(() => {
-    let interval;
-    if ((status === 'processing' || status === 'completed') && jobId) {
-      interval = setInterval(async () => {
+    let timer;
+    let stopped = false;
+    let failures = 0;
+    // One poll at a time (the next is scheduled when this one answers, so a
+    // slow server never gets a pile of them), and at the pace the job needs:
+    // every 2 s while it renders, 5 s while it waits in the queue, 15 s in a
+    // tab nobody is looking at.
+    let nextDelay = 2000;
+    let inFlight = false;
+    const stop = () => { stopped = true; clearTimeout(timer); };
+    const schedule = () => {
+      if (stopped) return;
+      const delay = (typeof document !== 'undefined' && document.hidden) ? 15000 : nextDelay;
+      timer = setTimeout(tick, delay);
+    };
+    const onVisible = () => {
+      if (!stopped && !inFlight && typeof document !== 'undefined' && !document.hidden) {
+        clearTimeout(timer);
+        timer = setTimeout(tick, 0);
+      }
+    };
+    const tick = async () => {
+        if (stopped || inFlight) return;
+        inFlight = true;
         try {
           const data = await pollJob(jobId);
+          failures = 0;
           console.log("Job status:", data);
 
           // Update results if available (real-time)
@@ -836,18 +953,19 @@ function App() {
 
           if (data.partial) setPartialJob(data.partial);
           setQueueInfo(data.status === 'queued' && data.queue ? data.queue : null);
+          nextDelay = data.status === 'queued' ? 5000 : 2000;
 
           if (data.status === 'completed') {
             setQueueInfo(null);
             setStatus('complete');
-            clearInterval(interval);
+            stop();
             refreshMe();
           } else if (data.status === 'failed') {
             setStatus('error');
             const errorMsg = data.error || (data.logs && data.logs.length > 0 ? data.logs[data.logs.length - 1] : "Process failed");
             setJobError(readableError(errorMsg));
             setLogs(prev => [...prev, "Error: " + errorMsg]);
-            clearInterval(interval);
+            stop();
             refreshMe();
           } else {
             // Update logs if available
@@ -858,10 +976,28 @@ function App() {
           }
         } catch (e) {
           console.error("Polling error", e);
+          failures += 1;
+          if (pollFailureAction(e, failures) === 'gone') {
+            stop();
+            // Back to idle (which drops the saved session) and on to History,
+            // where a finished job's clips are kept.
+            handleResetRef.current();
+            setSessionRecovered(false);
+            setJobGone(true);
+            if (historyAvailableRef.current) setActiveTab('history');
+          }
         }
-      }, 2000);
+        inFlight = false;
+        schedule();
+    };
+    if ((status === 'processing' || status === 'completed') && jobId) {
+      document.addEventListener('visibilitychange', onVisible);
+      timer = setTimeout(tick, 2000);
     }
-    return () => clearInterval(interval);
+    return () => {
+      stop();
+      document.removeEventListener('visibilitychange', onVisible);
+    };
   }, [status, jobId, refreshMe]);
 
 
@@ -946,14 +1082,13 @@ function App() {
 
   const tutorialLock = tutorialPhase === 'intro' || tutorialPhase === 'coach' || tutorialPhase === 'celebrate';
 
-  // Sign-up survey (cloud/onboarding.py): before the tutorial intro, never
-  // during the coach phase or the celebration. It may open while a job runs or
-  // once it is done: a link pasted on the landing resumes straight into
-  // processing after sign-in, and gating on 'idle' left ~half of all sign-ups
-  // (the landing-paste flow, 98% of whom never come back) unasked.
+  // Sign-up survey: deferred until after the user submits their first video
+  // (rendered inline & non-blocking during processing) so nothing gets between
+  // sign-in and pasting the first link.
   const [surveyDone, setSurveyDone] = useState(false);
-  const showSurvey = billingEnabled && !!me?.onboarding_survey_pending && !surveyDone
-    && (tutorialPhase === null || tutorialPhase === 'intro') && status !== 'error';
+  const showInlineSurvey = billingEnabled && !!me?.onboarding_survey_pending && !surveyDone
+    && (status === 'processing' || status === 'complete')
+    && tutorialPhase !== 'coach' && tutorialPhase !== 'celebrate';
 
   useEffect(() => {
     if (tutorialLock && activeTab !== 'dashboard') setActiveTab('dashboard');
@@ -962,7 +1097,7 @@ function App() {
   // Deep links into a tab: #app?tab=autopilot (Autopilot emails, the social
   // connect page's return URL). Read once per hash change, then the query is
   // dropped so a reload does not keep forcing the tab.
-  const [autopilotConnected, setAutopilotConnected] = useState(false);
+  const [autopilotConnected, setAutopilotConnected] = useState(null); // connect outcome, see lib/connectReturn.js
   useEffect(() => {
     const DEEP_LINK_TABS = ['autopilot', 'history', 'settings', 'thumbnails', 'dashboard', 'saasshorts'];
     const apply = () => {
@@ -972,13 +1107,26 @@ function App() {
       const tab = params.get('tab');
       if (!tab || !DEEP_LINK_TABS.includes(tab)) return;  // e.g. #app?tutorial=1
       setActiveTab(tab);
-      if (tab === 'autopilot' && params.get('connected') === '1') setAutopilotConnected(true);
-      try { window.history.replaceState(null, '', '#app'); } catch (_) { /* ignore */ }
+      // The connect outcome rides in the query string, not in the hash
+      // (lib/connectReturn.js): a cancel also comes back with connected=1.
+      if (tab === 'autopilot' && params.get('connected') === '1') {
+        setAutopilotConnected(readConnectReturn(window.location.search));
+      }
+      try {
+        window.history.replaceState(null, '', `${window.location.pathname}${stripConnectReturn(window.location.search)}#app`);
+      } catch (_) { /* ignore */ }
     };
     apply();
     window.addEventListener('hashchange', apply);
     return () => window.removeEventListener('hashchange', apply);
   }, []);
+
+  // Signed out on a tab that needs a session (the clips-ready email links to
+  // #app?tab=history): remember it, so the sign-in comes back here instead of
+  // to the Clip Generator (lib/tabAfterLogin, read by AuthContext).
+  useEffect(() => {
+    if (billingEnabled && !authLoading && !isSignedIn) rememberTabAfterLogin(activeTab);
+  }, [billingEnabled, authLoading, isSignedIn, activeTab]);
 
   // #app?checkout=cancel: back from a Stripe checkout opened inside the app
   // (cancel_url in cloud/billing.py), so the user lands on their clips again.
@@ -1088,6 +1236,7 @@ function App() {
       // Same tab so the connect page's redirectUrl brings the user back into the app.
       if (access_url) window.location.href = access_url;
     } catch (e) {
+      if (e instanceof QuotaError) { openQuotaWall(e, 'social_connect'); return; }
       alert('Could not open the connection page. Please try again.');
     }
   };
@@ -1099,6 +1248,7 @@ function App() {
       const { access_url } = await apiJson('/api/social/connect', { method: 'POST' });
       if (access_url) window.open(access_url, '_blank', 'noopener');
     } catch (e) {
+      if (e instanceof QuotaError) { openQuotaWall(e, 'calendar'); return; }
       alert('Could not open the calendar. Please try again.');
     }
   };
@@ -1218,6 +1368,14 @@ function App() {
       refreshMe();
 
     } catch (e) {
+      if (e instanceof QuotaError && e.code === 'free_queue_full') {
+        // The free queue is full: nothing was reserved or spent. Same plan
+        // wall, its own copy and source so the funnel is measured apart.
+        setStatus('idle');
+        setTopUpInfo({ context: 'queue_full', source: 'queue_full', highlight: 'starter' });
+        setShowTopUp(true);
+        return;
+      }
       if (e instanceof QuotaError) {
         setStatus('idle');
         refreshMe();
@@ -1274,6 +1432,7 @@ function App() {
   }, [billingEnabled, isSignedIn]);
 
   const handleReset = () => {
+    setJobGone(false);
     // Flush any pending edit-state sync before dropping the project: the clips
     // themselves are already archived to R2 as they were edited.
     flushClipState();
@@ -1291,6 +1450,9 @@ function App() {
     setJobError('');
     localStorage.removeItem(SESSION_KEY);
   };
+  useEffect(() => {
+    handleResetRef.current = handleReset;
+  });
 
   // --- UI Components ---
 
@@ -1606,6 +1768,9 @@ function App() {
           </div>
         </header>
 
+        {/* Declined renewal or plan set to end: on every screen, not only the account page. */}
+        {billingEnabled && isSignedIn && <BillingNotice />}
+
         {/* Persistent Missing Keys Banner — visible on every screen */}
         {keysMissing && activeTab !== 'settings' && (
           <div className="mx-3 sm:mx-6 mt-3 px-3.5 sm:px-4 py-3 bg-paper2 border border-rule rounded-card flex flex-wrap items-center justify-between gap-2.5 sm:gap-4 shrink-0 animate-fade">
@@ -1641,6 +1806,28 @@ function App() {
             </div>
             <button
               onClick={() => setSessionRecovered(false)}
+              aria-label="dismiss"
+              className="text-muted hover:text-ink transition-colors shrink-0 -m-1 p-1"
+            >
+              <X size={16} />
+            </button>
+          </div>
+        )}
+
+        {/* The restored job is no longer on the server (purged or not yours). */}
+        {jobGone && (
+          <div role="status" className="mx-3 sm:mx-6 mt-2 px-3.5 sm:px-4 py-3 bg-paper2 border border-rule rounded-card flex items-start justify-between gap-3 animate-fade shrink-0">
+            <div className="flex items-start sm:items-center gap-2 text-sm text-ink2 flex-wrap min-w-0">
+              <History size={16} className="text-brass shrink-0 mt-0.5 sm:mt-0" />
+              <span className="font-medium">That project is no longer open</span>
+              <span className="text-muted text-xs">
+                {billingEnabled && isSignedIn
+                  ? 'If it finished, its clips are saved in History.'
+                  : 'The server has already cleared it. Start a new project to keep going.'}
+              </span>
+            </div>
+            <button
+              onClick={() => setJobGone(false)}
               aria-label="dismiss"
               className="text-muted hover:text-ink transition-colors shrink-0 -m-1 p-1"
             >
@@ -2061,7 +2248,18 @@ function App() {
           {activeTab === 'history' && (
             <div className="h-full overflow-y-auto custom-scrollbar animate-fade">
               <div className="max-w-6xl mx-auto p-4 sm:p-6 md:p-8">
-                <HistoryTab onReopenProject={restoreProject} />
+                {billingEnabled && !isSignedIn ? (
+                  <div className="max-w-2xl mx-auto card p-8 text-center">
+                    <History size={28} className="mx-auto mb-4 text-brass" />
+                    <h1 className="font-display lowercase text-2xl text-ink mb-2">your clips are saved to your account</h1>
+                    <p className="text-muted text-sm mb-6">
+                      Sign in with the email address you used to create them and they open right here.
+                    </p>
+                    <button onClick={() => setShowLogin(true)} className="btn-primary">sign in</button>
+                  </div>
+                ) : (
+                  <HistoryTab onReopenProject={restoreProject} />
+                )}
               </div>
             </div>
           )}
@@ -2120,6 +2318,16 @@ function App() {
 
                 <MediaInput onProcess={handleProcess} isProcessing={status === 'processing'} />
 
+                <DemoSamplesShowcase
+                  onFocusInput={() => {
+                    const input = document.querySelector('input[type="url"]');
+                    if (input) {
+                      input.focus();
+                      input.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                    }
+                  }}
+                />
+
                 <div className="flex flex-wrap items-center justify-center gap-4 sm:gap-8 text-muted text-xs sm:text-sm">
                   <span className="flex items-center gap-2"><Youtube size={16} /> YouTube</span>
                   <span className="flex items-center gap-2"><Instagram size={16} /> Instagram</span>
@@ -2168,9 +2376,32 @@ function App() {
                     <p className="text-ink">
                       {queueInfo.ahead === 0
                         ? 'You are next in line. Starting in a moment…'
-                        : <>You are <b>#{queueInfo.position}</b> in line · about <b>{Math.max(1, Math.round(queueInfo.eta_seconds / 60))} min</b></>}
+                        : <>You are <b>#{queueInfo.position}</b> in line · {queueInfo.eta_is_minimum ? 'at least' : 'about'} <b>{Math.max(1, Math.round(queueInfo.eta_seconds / 60))} min</b></>}
                     </p>
-                    {billingEnabled && !['starter', 'creator', 'pro'].includes(plan) && queueInfo.ahead > 0 && (
+                    {queueSlow ? (
+                      /* The free queue is saturated and this video is far
+                         back in it: later arrivals can still pass it
+                         (eta_is_minimum), so the wait is hours, not minutes.
+                         Said here, when it is this user's wait, with the one
+                         thing that changes it. All of it is how the queue
+                         works: plan priority, and paying re-keys the video
+                         already in line. */
+                      <>
+                        <p className="mt-1 text-muted">
+                          High demand right now: free videos wait behind paid ones and this can take hours.
+                          We are adding capacity.
+                        </p>
+                        <button
+                          onClick={() => { track('QueueUpsellClick', { props: { position: String(queueInfo.position), slow: '1' } }); if (isManaged) openUpsell({ source: 'queue' }); else setShowPlanChoice(true); }}
+                          className="btn-primary mt-3"
+                        >
+                          Skip the line with a plan
+                        </button>
+                        <p className="mt-2 text-xs text-muted">
+                          Paid videos are usually ready in minutes, and this one moves to the front as soon as you subscribe.
+                        </p>
+                      </>
+                    ) : billingEnabled && !['starter', 'creator', 'pro'].includes(plan) && queueInfo.ahead > 0 && (
                       <button
                         onClick={() => { track('QueueUpsellClick', { props: { position: String(queueInfo.position) } }); if (isManaged) openUpsell({ source: 'queue' }); else setShowPlanChoice(true); }}
                         className="mt-2 text-xs lowercase text-brass hover:underline"
@@ -2189,7 +2420,17 @@ function App() {
                     syncedTime={syncedTime}
                     isSyncedPlaying={isSyncedPlaying}
                     syncTrigger={syncTrigger}
+                    logs={logs}
+                    progress={progress}
+                    sourceMinutes={partialJob?.processed_minutes || null}
                   />
+                )}
+
+                {/* Non-blocking onboarding survey shown while processing or beside results */}
+                {showInlineSurvey && (
+                  <div className="mb-4">
+                    <OnboardingSurvey inline onDone={() => setSurveyDone(true)} />
+                  </div>
                 )}
 
                 {/* Phones only. The scan box drops its invented telemetry at
@@ -2257,7 +2498,11 @@ function App() {
                 <div className="mb-4 sm:mb-6 shrink-0 space-y-3">
                   <h2 className="font-display lowercase text-lg sm:text-xl text-ink flex flex-wrap items-center gap-2">
                     <span className="mr-auto">Generated Shorts</span>
-                    {results?.clips?.length > 0 && (
+                    {clipsMaking ? (
+                      <span className="readout bg-paper3 px-2.5 py-1 rounded-full text-brass">
+                        {progress.ready}/{progress.total} Clips
+                      </span>
+                    ) : results?.clips?.length > 0 && (
                       <span className="readout bg-paper3 px-2.5 py-1 rounded-full">
                         {results.clips.length} Clips
                       </span>
@@ -2268,6 +2513,18 @@ function App() {
                       </span>
                     )}
                   </h2>
+                  {clipsMaking && (
+                    <div
+                      className="h-1 rounded-full bg-paper3 overflow-hidden"
+                      role="progressbar" aria-valuemin={0} aria-valuemax={progress.total} aria-valuenow={progress.ready}
+                      aria-label="Clips ready"
+                    >
+                      <div
+                        className="h-full bg-brass transition-all duration-500"
+                        style={{ width: `${(progress.ready / progress.total) * 100}%` }}
+                      />
+                    </div>
+                  )}
                   {results?.clips?.length > 0 && status === 'complete' && (
                     <div className="flex flex-col sm:flex-row sm:justify-end items-stretch sm:items-center gap-2">
                       <button
@@ -2323,20 +2580,30 @@ function App() {
                         onClick={() => openUpsell({ source: 'results_banner' })}
                         className="w-full text-left px-3 py-2.5 rounded-input bg-paper3 border border-brass/40 hover:border-brass text-sm transition-colors"
                       >
-                        <span className="text-ink">Like these clips?</span>{' '}
-                        <span className="text-muted">Upgrade and these exact clips lose the watermark on the spot, and stay for good.</span>{' '}
-                        <span className="text-brass font-medium">Remove the watermark →</span>
+                        <span className="text-ink">
+                          {results?.clips?.length <= FREE_CLIPS_QUIET
+                            ? `The free plan makes the ${FREE_CLIPS_PER_VIDEO} to ${FREE_CLIPS_QUIET} best clips of each video.`
+                            : 'Like these clips?'}
+                        </span>{' '}
+                        <span className="text-muted">
+                          {results?.clips?.length <= FREE_CLIPS_QUIET
+                            ? `Plans get every clip, up to ${MAX_CLIPS_PER_VIDEO} per video, and these lose the watermark on the spot.`
+                            : 'Upgrade and these exact clips lose the watermark on the spot, and stay for good.'}
+                        </span>{' '}
+                        <span className="text-brass font-medium">
+                          {results?.clips?.length <= FREE_CLIPS_QUIET ? 'Get every clip →' : 'Remove the watermark →'}
+                        </span>
                       </button>
                     )}
                     {showAutopilotNudge && (
-                      <div className="w-full flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-3 px-3 py-2.5 rounded-input bg-paper3 border border-rule text-sm">
+                      <div className="w-full flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-3 px-3 py-2.5 rounded-input bg-paper3 border border-brass/35 text-sm">
                         <div className="flex items-start gap-3 flex-1 min-w-0">
                           <Rocket size={16} className="text-brass shrink-0 mt-0.5" />
                           <div className="min-w-0 leading-relaxed">
-                            <span className="text-ink">Want this for every new video, without coming back?</span>{' '}
+                            <span className="text-ink font-medium">Want Shorts automatically whenever you upload?</span>{' '}
                             <span className="text-muted">
-                              Autopilot watches your YouTube channel and clips each new upload on its own
-                              {plan === 'free' ? ', included in every paid plan.' : '.'}
+                              Connect your YouTube channel (official OAuth) to enable Autopilot
+                              {plan === 'free' ? ' — included in every paid plan.' : '.'}
                             </span>
                           </div>
                           <button
@@ -2349,9 +2616,9 @@ function App() {
                         </div>
                         <button
                           onClick={() => { dismissAutopilotNudge('AutopilotNudgeClicked'); setActiveTab('autopilot'); }}
-                          className="btn-quiet shrink-0 text-xs py-1.5 px-3 lowercase w-full sm:w-auto"
+                          className="btn-primary shrink-0 text-xs py-1.5 px-3 lowercase w-full sm:w-auto"
                         >
-                          set up autopilot →
+                          connect youtube (oauth) →
                         </button>
                         <button
                           onClick={() => dismissAutopilotNudge('AutopilotNudgeDismissed')}
@@ -2419,15 +2686,18 @@ function App() {
                 <div className="flex-1 overflow-y-auto custom-scrollbar p-1">
                   {results && results.clips && results.clips.length > 0 ? (
                     <div className={`grid gap-4 pb-10 ${status === 'complete' ? 'grid-cols-[repeat(auto-fill,minmax(min(100%,600px),1fr))]' : 'grid-cols-1'}`}>
-                      {rankedClips.map(({ clip, index: i }) => (
+                      {rankedClips.map(({ clip, index: i }, rankIdx) => (
                         <ResultCard
                           key={`${jobId}-${i}-${clip.video_url || ''}`}
                           clip={clip}
                           index={i}
+                          rank={rankIdx}
                           jobId={jobId}
                           onEditClip={(index) => setEditingClip(index)}
                           onReframeClip={(index) => setReframingClip(index)}
+                          onModeChanged={status === 'processing' ? null : handleClipRerendered}
                           onUpgrade={isManaged ? openUpsell : null}
+                          onScheduleWeek={results.clips.length > 1 ? () => setShowScheduleWeek(true) : null}
                           initialState={projectState?.clips?.find((c) => c.index === i) || null}
                           onStateChange={handleClipStateChange}
                           durable={durableClips[i]}
@@ -2450,7 +2720,9 @@ function App() {
                     status === 'processing' ? (
                       <div className="h-full min-h-[140px] flex flex-col items-center justify-center text-muted space-y-3 text-center px-4">
                         <Loader2 size={28} className="animate-spin text-brass" />
-                        <p className="text-sm lowercase">Waiting for clips...</p>
+                        <p className="text-sm lowercase">
+                          {clipsMaking ? `Making ${progress.total} ${progress.total === 1 ? 'clip' : 'clips'}...` : 'Waiting for clips...'}
+                        </p>
                         <p className="text-xs text-muted/80 max-w-[26ch] leading-snug">
                           They appear here one by one as each finishes rendering.
                         </p>
@@ -2624,8 +2896,7 @@ function App() {
         />
       )}
       {showLogin && <LoginModal onClose={() => setShowLogin(false)} queued={typeof peekPendingJob()?.data?.payload === 'string'} />}
-      {showSurvey && <OnboardingSurvey onDone={() => setSurveyDone(true)} />}
-      {tutorialPhase && !showSurvey && (
+      {tutorialPhase && (
         <ClipTutorial
           phase={tutorialPhase}
           jobStatus={status}

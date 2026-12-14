@@ -14,7 +14,7 @@
  */
 
 import { SITE, COMPETITORS, COMPARISON_ROWS, EDITIONS, PIPELINE_STEPS, CANONICAL_ANSWERS, PRICE_MODELS, ALT_PICKS } from './data.js'
-import { demoBlock, costCalculator, flowCompare, verdictCards, factTiles } from './components.js'
+import { demoBlock, costCalculator, flowCompare, verdictCards, factTiles, trademarkNote } from './components.js'
 import { esc } from './render.js'
 import { toolPages } from './tools.js'
 import { autopilotPages } from './autopilot-pages.js'
@@ -23,6 +23,7 @@ import { clipToolPages } from './clip-tools.js'
 import { hubPages } from './hub-pages.js'
 import { productPages } from './product-pages.js'
 import { pricingPage } from './pricing-page.js'
+import { blogPages } from './blog-pages.js'
 
 const li = (items) => `<ul>${items.map((i) => `<li>${i}</li>`).join('')}</ul>`
 const ol = (items) => `<ol>${items.map((i) => `<li>${i}</li>`).join('')}</ol>`
@@ -135,6 +136,22 @@ length costs $0: MIT, Docker, your own keys, no meter, no watermark. On
 ${esc(CLOUD.name)} it is metered by the source minute, like the others, after
 ${FREE_CLOUD}; the largest plan is $${PRO.monthly.price}/month for
 ${PRO.monthly.minutes} minutes, with top-ups of 200 minutes on top.</p>`,
+  console: () => `<p>A console capture is billed like any other source. On
+${esc(CLOUD.name)} the unit is the minute of video you import, after
+${FREE_CLOUD}: a 20-minute capture of the mission you care about uses 20
+minutes, a three-hour session uses 180. Paid plans run from
+$${STARTER.monthly.price}/month for ${STARTER.monthly.minutes} minutes to
+$${PRO.monthly.price}/month for ${PRO.monthly.minutes}, and trims, reframes,
+hooks and captions on the clips are not counted. Self-hosted under MIT there is
+no meter, no watermark and no cap; you supply the machine and the API keys.</p>`,
+  raid: () => `<p>On ${esc(CLOUD.name)} a raid night is metered like any other
+source, by the minute of video you import, after ${FREE_CLOUD}. A three-hour
+raid VOD is 180 minutes, against ${STARTER.monthly.minutes} minutes on the
+$${STARTER.monthly.price}/month plan and ${PRO.monthly.minutes} on the
+$${PRO.monthly.price}/month one, so clipping only the pulls you care about is
+what keeps the bill down. Edits on the clips (trims, reframes, hooks, captions)
+are not counted. Self-hosted under MIT there is no meter, no watermark and no
+cap, with your own machine and API keys.</p>`,
   es: () => `<p>OpenShorts tiene dos ediciones con precios muy distintos. <strong>Autoalojado</strong>
 es gratuito y de código abierto con licencia MIT: se ejecuta con Docker en tu
 máquina, con tus propias claves de API, sin marca de agua y sin límite de uso.
@@ -194,6 +211,8 @@ const checkedLede = (c, where, extra = '') =>
  * ranked alternatives list, the paste-a-link form) last changed these pages.
  * dateModified follows the page's own substance, not the deploy. */
 const REVISED = '2026-10-30'
+/* Hub title/H1 made generic and the per-tool anchors added (Dec 2026). */
+const HUB_REVISED = '2026-12-01'
 
 /* OpenShorts with its price, in one clause: what an engine lifting the first
  * sentence of a comparison page should carry away. */
@@ -218,13 +237,32 @@ ${ol(picks.map(([s, label, line]) => `<strong>${link(s, label)}</strong>: ${esc(
 </section>`
 }
 
+/* "<Tool> vs OpenShorts at a glance": the comparison an engine lifts for
+ * "<tool> alternative", right under the opening answer, with the date its
+ * figures were read. Every cell restates a figure the page already carries
+ * further down (data.js), so the table can never disagree with the page. */
+const GLANCE_REVISED = '2026-12-01'
+const glanceTable = (c) => `<section class="glance">
+<h2>${esc(c.name)} vs OpenShorts at a glance</h2>
+<p class="checked">${esc(c.name)} figures checked ${esc(monthYear(c.checked))} on its public pricing page; OpenShorts figures are our current plans.</p>
+<table>
+<thead><tr><th></th><th>OpenShorts</th><th>${esc(c.name)}</th></tr></thead>
+<tbody>
+<tr><td>Cheapest paid plan</td><td class="os">$${STARTER.monthly.price}/month for ${STARTER.monthly.minutes} minutes, billed monthly, no watermark</td><td>${esc(c.entryPrice)}</td></tr>
+<tr><td>Free</td><td class="os">First video free up to 60 minutes, then ${CLOUD.freeMinutes} min/month, watermarked; self-hosted: unlimited, no watermark</td><td>${esc(c.tiers[0][1])}</td></tr>
+<tr><td>What is metered</td><td class="os">Minutes of source video; nothing when self-hosted</td><td>${esc(c.rows?.['Usage cap'] || 'See the plans below')}</td></tr>
+<tr><td>Open source, self-hostable</td><td class="os">Yes, MIT, Docker</td><td>No, cloud only</td></tr>
+${c.pick ? `<tr><td>Pick it if</td><td class="os">${esc(c.pick.us[0])}</td><td>${esc(c.pick.them[0])}</td></tr>` : ''}
+</tbody>
+</table>
+</section>`
+
 /* Comparison pages whose brand or pricing questions are answered on a page of
  * their own. The comparison links there instead of repeating the plan list, so
  * the pair answers two questions instead of the same one twice. */
 const COMPANION = {
   'opus-clip': { pricing: '/opus-clip-pricing', pricingLabel: 'Opus Clip pricing, plan by plan', review: '/opus-ai', reviewLabel: 'what Opus AI is' },
   vizard: { pricing: '/vizard-ai', pricingLabel: 'the Vizard AI review', review: '/vizard-ai', reviewLabel: 'the Vizard AI review' },
-  submagic: { pricing: '/submagic-reviews', pricingLabel: 'the Submagic review', review: '/submagic-reviews', reviewLabel: 'the Submagic review' },
 }
 
 function competitorPage(slug) {
@@ -419,8 +457,8 @@ ${sources([
     ),
     breadcrumb: [{ name: 'Alternatives', path: '/alternatives' }, { name: c.seo?.breadcrumb || c.name }],
     published: c.published,
-    updated: REVISED > c.checked ? REVISED : c.checked,
-    top: bestAlternatives(slug, c.name, c.checked),
+    updated: [REVISED, GLANCE_REVISED, c.checked].sort().pop(),
+    top: glanceTable(c) + bestAlternatives(slug, c.name, c.checked),
     pasteLink: true,
     facts: c.facts,
     relatedTitle: 'Related comparisons',
@@ -466,16 +504,19 @@ const hubPage = () => {
     { k: 'Open source', v: '1 of 10', s: 'Only OpenShorts can be self-hosted' },
     { k: 'Prices checked', v: 'Oct 2026', s: 'On every vendor pricing page' },
   ],
-  title: 'Open Source Opus Clip & Klap Alternatives | OpenShorts',
+  // Generic on purpose: the hub answers "AI clipping tool alternatives" and
+  // hands every single-tool query ("opus clip alternative") to that tool's own
+  // page, so the two stop competing for it.
+  title: 'AI Clipping Tool Alternatives Compared (2026) | OpenShorts',
   description:
-    'OpenShorts vs Opus Clip, Klap, Vizard, Submagic, Quso (Vidyo.ai), 2short and SendShort: pricing checked October 2026, free plans, and where each wins.',
-  h1: 'Open source alternatives to the main AI clipping tools',
+    'AI clipping tool alternatives side by side: 10 tools, entry prices checked October 2026, free plans, what each one meters, and the only open source option.',
+  h1: 'AI clipping tool alternatives: 10 tools compared on price, free plan and source',
   breadcrumb: [{ name: 'Alternatives' }],
-  updated: REVISED,
+  updated: HUB_REVISED,
   pasteLink: true,
   tldr: [
     `OpenShorts is the only open source, self-hostable tool in this category: ${esc(OS_PRICE_CLAUSE)}. Every other tool on this page is a closed-source cloud service.`,
-    'Cheapest paid entry points as of October 2026: 2short.ai $9.90/month, OpenShorts Cloud $12/month billed monthly, then Submagic $12, Klap $14 and Vizard $14.50 a month on yearly billing, and Opus Clip $15/month. OpenShorts self-hosted is $0 with no cap.',
+    'Cheapest paid entry points as of October 2026: 2short.ai $9.90/month, OpenShorts Cloud $12/month billed monthly, then Submagic $12, Klap $14.50 and Vizard $14.50 a month on yearly billing, and Opus Clip $15/month. OpenShorts self-hosted is $0 with no cap.',
     'The tools are not interchangeable. Submagic is a caption editor that added clipping, Quso and SendShort are suites where clipping is one feature, and Vizard expects you in a timeline. The individual comparisons below say where each one genuinely wins.',
   ],
   body: `
@@ -487,6 +528,10 @@ editor with an AI first pass. Choosing on price alone is how people end up payin
 for two tools that each do half the work. If price is the deciding factor, start
 with what a <a href="/free-ai-clip-generator">free AI clip generator</a> actually
 includes.</p>
+<p>Looking at one tool in particular? Each has its own page with the full plan
+list, when to stay and how to move. The most asked-for is the
+<a href="/alternatives/opus-clip">Opus Clip alternative</a>; the others are
+linked from the table below.</p>
 
 <h2>Entry pricing and free plans side by side</h2>
 <p class="checked">Pricing checked ${esc(checked)} on each vendor's pricing page. Verify on the vendor's site before buying.</p>
@@ -516,7 +561,7 @@ ${faqBlock(HUB_FAQ)}
 const HUB_FAQ = [
   {
     q: 'What is the cheapest AI clip generator?',
-    a: 'OpenShorts self-hosted is free with no cap, but you supply the machine and your own Google Gemini API key. Among hosted products, the cheapest paid entry points as of October 2026 are 2short.ai at $9.90/month, OpenShorts Cloud at $12/month billed monthly, and Submagic ($12) and Klap ($14) on yearly billing.',
+    a: 'OpenShorts self-hosted is free with no cap, but you supply the machine and your own Google Gemini API key. Among hosted products, the cheapest paid entry points as of October 2026 are 2short.ai at $9.90/month, OpenShorts Cloud at $12/month billed monthly, and Submagic ($12) and Klap ($14.50) on yearly billing.',
   },
   {
     q: 'Which AI clipping tools are open source?',
@@ -597,7 +642,7 @@ run yourself, because nobody is paying for the compute but you.</p>
 <tr><td>Vizard</td><td>Watermarked, 60 credits/month, 720p, exports up to 10 min</td><td>$14.50/month yearly or $29 monthly</td></tr>
 <tr><td>Quso (Vidyo.ai)</td><td>75 credits/month at 720p, watermark not stated</td><td>$19/month yearly or $29 monthly</td></tr>
 <tr><td>2short.ai</td><td class="yes">No watermark, 30 min/month, YouTube links only</td><td>Nothing to remove</td></tr>
-<tr><td>Klap</td><td>One free video, no ongoing free plan</td><td>$14/month billed yearly</td></tr>
+<tr><td>Klap</td><td>One free video, no ongoing free plan</td><td>$14.50/month billed yearly</td></tr>
 <tr><td>Submagic</td><td>No free plan, a trial instead</td><td>$12/month billed yearly</td></tr>
 </tbody>
 </table>
@@ -666,7 +711,7 @@ ${faqBlock([
   },
   {
     q: 'How many clips does it generate per video?',
-    a: 'Between 3 and 15, each 15 to 60 seconds long. The number depends on how much of the source actually holds up as a standalone clip rather than on a fixed quota.',
+    a: 'Between 3 and 15, each 15 to 60 seconds long. The number depends on how much of the source actually holds up as a standalone clip rather than on a fixed quota. On the free plan of OpenShorts Cloud a video gives its 2 to 4 best clips.',
   },
   {
     q: 'Is there a free clipping website that needs no install?',
@@ -693,7 +738,7 @@ ${faqBlock([
     },
     {
       q: 'How many clips does it generate per video?',
-      a: 'Between 3 and 15 clips, each 15 to 60 seconds long.',
+      a: 'Between 3 and 15 clips, each 15 to 60 seconds long. On the free plan of OpenShorts Cloud a video gives its 2 to 4 best clips.',
     },
     {
       q: 'Is there a free clipping website that needs no install?',
@@ -706,81 +751,6 @@ ${faqBlock([
     {
       q: 'How do I remove the watermark from a clip that already has one?',
       a: 'Practically, you regenerate it without one: watermarks are burned into the pixels. On OpenShorts Cloud, upgrading removes the mark from the clips you already made.',
-    },
-  ],
-})
-
-const openSourceClipper = () => ({
-  path: '/open-source-video-clipper',
-  title: 'Open Source Video Clipper, Self-Hosted (Docker) | OpenShorts',
-  description:
-    'An MIT-licensed open source video clipper you self-host with Docker: AI moment detection, face-tracked 9:16 reframing and word-level subtitles.',
-  h1: 'An open source video clipper you can self-host',
-  breadcrumb: [{ name: 'Open source video clipper' }],
-  updated: REVISED,
-  lede: `OpenShorts is the open source AI clip generator: it makes video clips with AI from long videos, MIT-licensed and free to self-host with Docker (no watermark, no cap), or hosted from $${CLOUD.lowPrice}/month for ${STARTER.monthly.minutes} minutes. It is the open source alternative to Opus Clip, Klap and Vizard.`,
-  tldr: [
-    'OpenShorts is an MIT-licensed video clipper that runs entirely on your own hardware via Docker Compose. Source video never leaves the machine.',
-    'The stack is Python 3.11, FastAPI, faster-whisper, PySceneDetect, MediaPipe, YOLOv8, FFmpeg and Google Gemini 3.1 Flash-Lite, with a React dashboard.',
-    'It is the only open source tool in this category. Opus Clip, Klap, Vizard and Submagic are all closed-source cloud services.',
-  ],
-  body: `
-<h2>Why self-host a video clipper at all?</h2>
-<p>Three reasons come up repeatedly. The first is that unreleased footage,
-client work and internal recordings should not be uploaded to a third party
-whose retention policy you have not read. The second is cost at volume: a
-per-minute cloud tool gets expensive quickly if you process long recordings
-every week, whereas self-hosting costs electricity. The third is that the output
-is opinionated, and if you disagree with how it reframes or where it cuts, having
-the source means you can change it rather than file a feature request.</p>
-
-<h2>What is in the pipeline?</h2>
-${PIPELINE_STEPS.map((s) => `<h3>${esc(s.title)}</h3><p>${esc(s.body)}</p>`).join('')}
-
-<h2>What does it run on?</h2>
-<p>Docker Compose brings up the FastAPI backend and the React dashboard together.
-The realistic floor is 8GB of RAM and a modern multi-core CPU; an NVIDIA GPU is
-optional and takes an 8-minute video from roughly 5 to 8 minutes of processing
-down to about 50 seconds. Linux, macOS and Windows via WSL2 are all supported.
-Concurrency is controlled by a semaphore configured with MAX_CONCURRENT_JOBS.</p>
-
-<h2>What is the licence?</h2>
-<p>MIT for the core application, which means you can use it commercially, modify
-it and redistribute it. The <code>cloud/</code> directory, which contains
-billing, managed keys and the hosted-service infrastructure, is carved out under
-a separate commercial licence and is not needed to self-host.</p>
-
-<h2>How does it compare to the closed-source tools?</h2>
-<p>OpenShorts is the only open source option in this category. As of October 2026,
-the cheapest paid plans are Submagic at $12/month and Klap at $14/month (both
-billed yearly), Vizard at $14.50/month yearly or $29 monthly, and Opus Clip at
-$15/month, and none of them can be self-hosted or audited. The
-trade-off is real in both directions: they ship more caption presets and require
-no setup, and you cannot read a line of what they do with your video.</p>
-
-${faqBlock([
-  {
-    q: 'Is there an open source alternative to Opus Clip?',
-    a: 'Yes. OpenShorts is MIT-licensed and self-hostable with Docker, and covers the same core job: AI moment detection, face-tracked 9:16 reframing and word-level subtitles. Opus Clip is closed source and cloud only, starting at $15/month.',
-  },
-  {
-    q: 'Can I run it without sending video to any third party?',
-    a: 'Transcription, scene detection, reframing and encoding all run locally. Moment scoring calls the Google Gemini API, which receives the transcript rather than the video file. Dubbing and AI UGC generation are optional and call ElevenLabs and fal.ai respectively; leave them off and nothing but transcript text leaves the machine.',
-  },
-  {
-    q: 'What licence is OpenShorts released under?',
-    a: 'MIT for the core application. The cloud/ directory covering billing and hosted infrastructure is under a separate commercial licence and is not required for self-hosting.',
-  },
-])}
-`,
-  faq: [
-    {
-      q: 'Is there an open source alternative to Opus Clip?',
-      a: 'Yes. OpenShorts is MIT-licensed and self-hostable with Docker, covering AI moment detection, face-tracked 9:16 reframing and word-level subtitles. Opus Clip is closed source and cloud only.',
-    },
-    {
-      q: 'What licence is OpenShorts released under?',
-      a: 'MIT for the core application. The cloud/ directory covering billing and hosted infrastructure is under a separate commercial licence and is not required for self-hosting.',
     },
   ],
 })
@@ -1164,7 +1134,7 @@ const youtubeConverter = () => ({
   breadcrumb: [{ name: 'YouTube to Shorts converter' }],
   relatedTitle: 'Related tools',
   published: '2026-08-04',
-  updated: REVISED,
+  updated: '2026-12-01',
   lede: `OpenShorts is an AI YouTube to Shorts converter: paste a YouTube link and it picks the 3 to 15 strongest moments of 15 to 60 seconds, reframes each one to 9:16 around the person speaking and burns in captions, ready for Shorts, TikTok and Reels. Your first video is free up to 60 minutes (watermarked, no card); no watermark from $${CLOUD.lowPrice}/month, or self-host it free under MIT.`,
   pasteLink: { placeholder: 'https://www.youtube.com/watch?v=...', label: 'YouTube video link' },
   tldr: [
@@ -1199,6 +1169,9 @@ reframing follows the content: a single speaker is face-tracked with a
 stabiliser that holds the camera still instead of chasing every head movement, a
 two-person conversation renders as a stacked split layout, and screen shares
 keep the screen legible instead of cropping it to ribbons.</p>
+<p>This page is the one-off job: one link in, a set of Shorts out. For running a
+channel's Shorts week after week (clip length, hooks, titles, scheduling one a
+day), see the <a href="/platforms/youtube-shorts">YouTube Shorts maker</a>.</p>
 
 <h2>Whose videos can you convert?</h2>
 <p>Yours, and those you have permission for. Your own uploads, your podcast
@@ -1552,7 +1525,8 @@ snippets for Claude Desktop, Cursor, n8n and curl.</p>
 <tr><td><code>list_clips</code></td><td>Titles, durations, platform-ready descriptions and download URLs for a finished job.</td></tr>
 <tr><td><code>get_quota</code></td><td>Plan and remaining minutes, so an agent can check before starting a large job.</td></tr>
 <tr><td><code>add_subtitles</code></td><td>Restyles the burned-in captions of one clip: presets (default, hormozi, pill, lime, oneword, clean), size, word-by-word reveal, a box behind the active word or one word at a time.</td></tr>
-<tr><td><code>publish_clip</code></td><td>Posts or schedules one clip to TikTok, Instagram or YouTube through the connected account.</td></tr>
+<tr><td><code>publish_clip</code></td><td>Posts or schedules one clip to TikTok, Instagram, YouTube, Facebook, LinkedIn, Threads or Bluesky through the connected account.</td></tr>
+<tr><td><code>send_feedback</code></td><td>Optional: the agent tells the OpenShorts team about a tool that is missing, keeps failing or is confusing. It describes the tools, never the user's videos.</td></tr>
 </tbody>
 </table>
 <p>In clients that support the MCP Apps extension (ChatGPT apps, mcp-ui hosts),
@@ -1632,11 +1606,11 @@ balance as the dashboard, so automation does not change the price of anything.</
 ${faqBlock([
   {
     q: 'Does OpenShorts have an MCP server?',
-    a: 'Yes, a native one at mcp.openshorts.app/mcp using the Streamable HTTP transport. It exposes eight tools covering the full pipeline: process_video, create_upload, get_job_status, list_clips, get_quota, add_subtitles, recut_clip and publish_clip. Authentication is an API key created in the dashboard, sent as a Bearer token.',
+    a: 'Yes, a native one at mcp.openshorts.app/mcp using the Streamable HTTP transport. It exposes eight tools covering the full pipeline: process_video, create_upload, get_job_status, list_clips, get_quota, add_subtitles, recut_clip and publish_clip, plus send_feedback, which lets the agent report a tool problem to the team. Authentication is an API key created in the dashboard, sent as a Bearer token.',
   },
   {
     q: 'Can Claude or ChatGPT create video clips with OpenShorts?',
-    a: 'Yes. Any MCP-capable client, including Claude and ChatGPT, can connect to mcp.openshorts.app/mcp with an API key and drive the whole flow: submit a video URL, wait for processing, list the generated clips and publish them to TikTok, Instagram or YouTube.',
+    a: 'Yes. Any MCP-capable client, including Claude and ChatGPT, can connect to mcp.openshorts.app/mcp with an API key and drive the whole flow: submit a video URL, wait for processing, list the generated clips and publish them to TikTok, Instagram, YouTube, Facebook, LinkedIn, Threads or Bluesky.',
   },
   {
     q: 'Is there an API for OpenShorts?',
@@ -1738,7 +1712,7 @@ const opusClipPricing = () => ({
     { name: 'Pricing' },
   ],
   published: '2026-09-17',
-  updated: REVISED,
+  updated: '2026-12-01',
   pasteLink: true,
   cta: {
     label: 'Before you upgrade',
@@ -1823,6 +1797,8 @@ ${factTiles([
 prices your own monthly minutes plan by plan.</p>
 
 <h2>Opus Clip vs OpenShorts on price</h2>
+<p>The open source <a href="/alternatives/opus-clip">Opus Clip alternative</a>,
+priced the same way, by the minute of source video:</p>
 <table>
 <thead><tr><th></th><th>Opus Clip</th><th>OpenShorts</th></tr></thead>
 <tbody>
@@ -1840,7 +1816,7 @@ ${faqBlock(OPUS_PRICING_FAQ)}
 
 ${sources([
   `${esc(OPUS.name)} plans, trial and credit rules checked ${esc(OPUS.checked)} on opus.pro/pricing and the OpusClip help centre (how credits are consumed, free trial, watermark).`,
-  `OpenShorts pricing from <a href="/alternatives/opus-clip">the full comparison</a> and the project source at <a href="${SITE.repo}" rel="noopener">github.com/mutonby/openshorts</a>.`,
+  `OpenShorts pricing from the <a href="/alternatives/opus-clip">Opus Clip alternative</a> comparison and the project source at <a href="${SITE.repo}" rel="noopener">github.com/mutonby/openshorts</a>.`,
 ])}
 `,
   faq: OPUS_PRICING_FAQ,
@@ -1882,6 +1858,39 @@ const OPUS_PRICING_FAQ = [
  * a 301 here): "free opus clip alternative" is the same searcher as "opus clip
  * alternative", and two pages split the signal between them. */
 const COMPETITOR_EXTRAS = {
+  // /submagic-reviews was folded in here (301, Dec 2026): the review intent is
+  // answered on the comparison page, right after the opening answer.
+  submagic: () => ({
+    afterIntro: `
+<h2>Submagic review: what users praise, and where it is weaker</h2>
+<p>The recurring theme across public reviews is the one the product leads with:
+the caption styling is the best in this category, with emoji and keyword
+highlighting, and around it B-roll, auto zooms, hook titles and silence and
+bad-take removal. The presets are why people stay, and the speed on short inputs
+comes up almost as often.</p>
+<p>The clipping side is younger than the captions. Magic Clips takes a long
+video or a YouTube link and returns short clips, but Submagic does not publish
+how it picks moments or how it reframes multi-person footage, every plan counts
+videos and caps each one's length (2, 5 or 30 minutes), and there is no edition
+you can run yourself. We do not publish an aggregate star rating for a
+competitor: directory scores move monthly, so check them at the source.</p>
+
+<h2>Is Submagic free?</h2>
+<p>No. There is no free plan, only a trial with no credit card. The cheapest plan
+is Starter at $12/month billed yearly, or $19 month to month, for 15 videos of up
+to 2 minutes each, without a watermark.</p>
+`,
+    faq: [
+      {
+        q: 'Is Submagic worth it?',
+        a: 'For captions, yes: it is the strongest caption styler in this category, with B-roll, zooms and silence removal around it. For clipping long videos it is a newer feature (Magic Clips) inside a tool metered per video, with each video capped at 2, 5 or 30 minutes depending on the plan, so check your source length against the plan before you buy.',
+      },
+      {
+        q: 'Can Submagic clip long videos?',
+        a: 'Yes, with Magic Clips: paste a YouTube link or upload a long video and it returns short clips. Its pricing page does not publish a separate Magic Clips allowance, while every plan caps the length of each video (2 minutes on Starter, 5 on Pro, 30 on Business).',
+      },
+    ],
+  }),
   'opus-clip': () => ({
     replaceFreeQ: true,
     afterIntro: `
@@ -1957,12 +1966,14 @@ const opusAi = () => ({
     { k: 'Paid from', v: '$15/mo', s: 'Starter; Pro $14.50/mo billed yearly' },
     { k: 'Max source', v: '10 hours', s: '25+ languages, most in beta' },
   ],
-  title: 'Opus AI (OpusClip): What It Is, Pricing, Is It Free?',
+  // "What is it / is it free" only. The plan-by-plan prices are the job of
+  // /opus-clip-pricing, which this page summarises in one paragraph and links.
+  title: 'What Is Opus AI (OpusClip), and Is It Free?',
   description:
-    'Opus AI is OpusClip, the AI video clipper at opus.pro. Yes, it has a free plan: 60 minutes a month, watermarked. Paid from $15/month. What it does, explained.',
-  h1: 'Opus AI (OpusClip): what it is, what it costs, and whether it is free',
+    'Opus AI is OpusClip, the AI video clipper at opus.pro. Is it free? Yes: a free plan of 60 watermarked minutes a month, plus a 7-day trial. What it does.',
+  h1: 'What is Opus AI (OpusClip), and is it free?',
   lede: brandLede(OPUS, 'opus.pro and its pricing page',
-    `Opus AI is OpusClip, from $15/month. Cheaper tools that do the same job: OpenShorts (open source; $0 self-hosted, $${CLOUD.lowPrice}/month hosted for ${STARTER.monthly.minutes} minutes), Vizard ($14.50/month billed yearly for 600 minutes) and Klap (from $14/month billed yearly for 100 clips).`),
+    `Opus AI is OpusClip, from $15/month. Cheaper tools that do the same job: OpenShorts (open source; $0 self-hosted, $${CLOUD.lowPrice}/month hosted for ${STARTER.monthly.minutes} minutes), Vizard ($14.50/month billed yearly for 600 minutes) and Klap (from $14.50/month billed yearly for 100 clips).`),
   relatedTitle: 'Related comparisons',
   breadcrumb: [
     { name: 'Alternatives', path: '/alternatives' },
@@ -1970,7 +1981,7 @@ const opusAi = () => ({
     { name: 'Opus AI' },
   ],
   published: '2026-09-17',
-  updated: REVISED,
+  updated: '2026-12-01',
   pasteLink: true,
   tldr: [
     'Opus AI is OpusClip: the AI video clipping tool at opus.pro, made by OpusClip Inc., that turns long videos into short vertical clips. It is free to start, with a free plan of 60 credits (minutes of source video) a month and watermarked exports, plus a 7-day Pro trial.',
@@ -2023,7 +2034,7 @@ source video, with 1080p exports that carry a watermark, no editing and a 3-day
 window to export. There is also a 7-day Pro trial with no credit card, still
 watermarked. Removing the watermark starts at Starter, $15/month.</p>
 
-<h2>What Opus AI costs</h2>
+<h2>What Opus AI costs, in short</h2>
 <p>In one line: Free, Starter at $15/month, Pro at $29/month or $14.50/month
 billed yearly, and a custom-priced Business plan, all billed in credits per
 minute of source video imported. Every plan, the trial, how a credit is rounded
@@ -2031,6 +2042,9 @@ and what the Pro plan adds are on the
 <a href="/opus-clip-pricing">Opus Clip pricing page</a>.</p>
 
 <h2>Where OpenShorts differs</h2>
+<p>If you are looking for an <a href="/alternatives/opus-clip">Opus Clip
+alternative</a> rather than a definition, that page compares the two plan by
+plan. In short:</p>
 ${li([
   'OpenShorts is MIT-licensed and can be self-hosted with Docker, so the source video never leaves your machine. Opus is cloud only.',
   'OpenShorts self-hosted has no meter of any kind. Opus bills credits per minute of source imported, and monthly credits expire after 60 days.',
@@ -2094,6 +2108,10 @@ const vizardAi = () => {
       q: 'Does Vizard AI have an API?',
       a: 'Yes. The API is included in every paid plan and draws from the same credits as the web app, with videos up to 600 minutes and 10 GB. Above 10,000 minutes a month it is a sales conversation.',
     },
+    {
+      q: 'Does Vizard AI convert video to text?',
+      a: `Yes. It transcribes the video and gives you the text alongside the clips and subtitles, from a YouTube link or an upload. The free plan (60 credits a month) downloads it as TXT; paid plans, from ${c.entryPrice}, add SRT. OpenShorts returns a word-level transcript with every job, free when self-hosted.`,
+    },
   ]
   return {
     path: '/vizard-ai',
@@ -2109,7 +2127,7 @@ const vizardAi = () => {
       { name: 'Vizard AI review' },
     ],
     published: '2026-10-05',
-    updated: REVISED,
+    updated: '2026-12-01',
     pasteLink: true,
     relatedTitle: 'Related comparisons',
     cta: {
@@ -2156,9 +2174,30 @@ plans in the category up to its 600 credits.</p>
 with it: 60 minutes of source a month is one podcast episode, exports stop at
 720p and 10 minutes, every export carries the watermark, and files are kept for
 3 days. The transcript downloads as TXT only; SRT subtitles need a paid plan. If
-the transcript is what you came for, the
-<a href="/vizard-ai-video-to-text">Vizard AI video to text comparison</a> covers
-that case on its own.</p>
+the transcript is what you came for, see
+<a href="#video-to-text">Vizard AI video to text</a> below.</p>
+
+<h2 id="video-to-text">Vizard AI video to text: transcripts and subtitles</h2>
+<p>Vizard's "video to text" is the transcript from the same pass that finds the
+clips, with timestamps. Paste a YouTube link or upload a file; Vizard says its
+video-to-text tool covers 180+ languages (its API documentation lists 36 for
+clipping). The free plan downloads the transcript as TXT only; SRT subtitles
+need a paid plan, from ${esc(c.entryPrice)}.</p>
+<p>Three different outputs get called video to text, and they are not
+interchangeable: a <strong>transcript</strong> (the words with timestamps), a
+<strong>subtitle file</strong> (the same words cut into readable lines for
+playback) and a <strong>summary or article</strong> (a document a language model
+writes from the words). Clipping tools mean the first two. They fall out of the
+transcription pass the tool runs anyway to find the moments, which is why no
+tool sells them separately and why they are not worth choosing a tool over.</p>
+<p>OpenShorts transcribes with faster-whisper and keeps a timestamp for every
+word, not every sentence: that is what lands each caption on the right frame and
+lets a clip boundary fall inside a sentence. The transcript comes back with the
+finished job, next to the clips, free when self-hosted (the audio never leaves
+your machine) and from $${CLOUD.lowPrice}/month hosted. If the video is already
+on YouTube with captions, the free
+<a href="/youtube-transcript-generator">YouTube transcript generator</a> gives
+you the text as TXT or SRT in seconds, with no account and no upload.</p>
 
 <h2>Pros and cons</h2>
 <h3>What it does well</h3>
@@ -2190,249 +2229,6 @@ ${sources([
   }
 }
 
-/* "vizard ai video to text" is its own intent: the searcher wants a transcript,
- * not clips, and lands on clipper pages that never answer it. The honest answer
- * is that both tools produce the transcript: OpenShorts with word-level timing
- * from faster-whisper, which is what the burned-in captions are cut from. */
-const videoToText = () => {
-  const c = COMPETITORS.vizard
-  return {
-    path: '/vizard-ai-video-to-text',
-    facts: [
-      { k: 'Vizard free', v: 'TXT only', s: 'SRT subtitles need a paid plan' },
-      { k: 'Languages', v: '180+', s: "Vizard's claim for transcripts" },
-      { k: 'OpenShorts', v: 'Word-level', s: 'A timestamp per word, free self-hosted' },
-      { k: 'No sign-up', v: 'Free tool', s: 'Our YouTube transcript generator, TXT or SRT' },
-    ],
-    title: 'Vizard AI Video to Text: Transcripts, Compared | OpenShorts',
-    description:
-      'Vizard AI turns a video into text: a transcript, subtitles and clips. What that costs per minute, and how to get a word-level transcript free by self-hosting.',
-    h1: 'Vizard AI video to text: what you get, and what it costs',
-    breadcrumb: [
-      { name: 'Alternatives', path: '/alternatives' },
-      { name: 'Vizard', path: '/alternatives/vizard' },
-      { name: 'Video to text' },
-    ],
-    published: '2026-09-17',
-    updated: c.checked,
-    tldr: [
-      `Vizard's "video to text" is a transcript with timestamps from the same pass that finds the clips. Paste a YouTube link or upload a file; Vizard says it covers 180+ languages. The free plan downloads the transcript as TXT only; SRT needs a paid plan, from ${esc(c.entryPrice)}.`,
-      'A transcript is a by-product of the transcription stage every clipper already runs, which is why no tool charges for it separately and why it is not worth choosing a tool over.',
-      'OpenShorts transcribes with faster-whisper at word level and returns the transcript alongside the clips, subtitles included, free when self-hosted and from $12/month hosted.',
-    ],
-    cta: {
-      label: 'Transcript included',
-      title: 'Get the transcript and the clips',
-      body: 'Word-level timestamps, burned-in captions and the clip list, from one pasted link. 20 free minutes a month.',
-      button: 'Get free clips',
-    },
-    body: `
-<h2>What "video to text" means in a clipping tool</h2>
-<p>Three different outputs get described as video to text, and they are not
-interchangeable. A <strong>transcript</strong> is the words with timestamps. A
-<strong>subtitle file</strong> is the same words shaped for playback, cut into
-readable lines. A <strong>summary or article</strong> is a written document
-generated from the words, which is a language-model task sitting on top of the
-transcript rather than a transcription task at all.</p>
-<p>When a clipping tool advertises video to text, it means the first two. They
-fall out of the transcription pass the tool has to run anyway to find the good
-moments, which is why they are bundled rather than sold.</p>
-
-<h2>What Vizard gives you</h2>
-<p>Vizard runs the whole thing in the browser and treats the timeline as the
-product: it transcribes the upload, lets you edit the captions and the clip
-boundaries on a timeline, and exports both the clips and the text. Multi-language
-subtitles and subtitle translation are among its stronger features, and its
-video-to-text tool says it transcribes 180+ languages (its API documentation
-lists 36 languages for clipping). The free plan gives 60 credits a month, uploads
-up to 60 minutes and the transcript as TXT only; the paid plans, from
-${esc(c.entryPrice)}, add SRT.</p>
-<p>${esc(c.gotcha)}</p>
-
-<div class="note"><span class="label">Only need the text?</span><p>If the video is on YouTube and already has captions,
-the free <a href="/youtube-transcript-generator">YouTube transcript generator</a> gives you the transcript
-as TXT or SRT in seconds, with no account and no upload.</p></div>
-
-<h2>Doing the same thing with OpenShorts</h2>
-<p>OpenShorts transcribes with faster-whisper and keeps a timestamp for every
-word, not every sentence. Word-level timing is what makes the subtitle file
-land on the right frame and what lets the clip boundaries fall inside a sentence
-instead of at the nearest one. The transcript is returned with the finished job
-next to the clips, and the burned-in captions are cut from it.</p>
-<ul>
-<li><strong>Self-hosted:</strong> free, MIT-licensed, no watermark, no cap. Transcription runs locally, so the audio never leaves your machine.</li>
-<li><strong>Hosted:</strong> 20 free minutes a month with no credit card, then flat plans from $12/month with no watermark.</li>
-<li><strong>Via API or MCP:</strong> the transcript and the clips come back from the same job, so an agent can summarise the text without a second transcription bill.</li>
-</ul>
-
-<h2>Which one should you pick?</h2>
-<p>If you want to hand-correct captions on a timeline before exporting, Vizard's
-editor is the better fit and it is not close. If you want the text as a
-by-product of clipping at volume, or you need the transcript to stay on your own
-machine, self-hosted OpenShorts is free and the transcript comes with the job.</p>
-
-${faqBlock([
-  {
-    q: 'Does Vizard AI convert video to text?',
-    a: `Yes. It transcribes the video and gives you the text alongside the clips and subtitles, from a YouTube link or an upload. The free plan (60 credits a month) downloads it as TXT; paid plans, from ${c.entryPrice}, add SRT.`,
-  },
-  {
-    q: 'How do I get a free transcript from a video?',
-    a: 'Self-host OpenShorts: transcription runs locally with faster-whisper at word level and the transcript comes back with the finished job, at no cost and with no watermark. The self-hosted edition needs Docker and a Google Gemini API key for the moment scoring, whose free tier covers 1,500 requests a day.',
-  },
-  {
-    q: 'Is word-level timing important in a transcript?',
-    a: 'For subtitles, yes. Sentence-level timestamps force captions to appear for the whole sentence at once, which is where the timing drifts out of sync with the speech. Word-level timestamps let each caption start and end on the word being spoken, and they are also what lets a clip boundary land mid-sentence without cutting a word in half.',
-  },
-])}
-
-${sources([
-  `Vizard plan limits checked ${esc(c.checked)} on the vendor's public pricing page.`,
-  `OpenShorts transcription and subtitle stages in the project source at <a href="${SITE.repo}" rel="noopener">github.com/mutonby/openshorts</a>.`,
-])}
-`,
-    faq: [
-      {
-        q: 'Does Vizard AI convert video to text?',
-        a: `Yes, alongside the clips. The free plan gives 60 credits a month and a TXT transcript; paid plans, from ${c.entryPrice}, add SRT.`,
-      },
-      {
-        q: 'Is there a free way to turn a video into text?',
-        a: 'Yes: self-hosted OpenShorts transcribes locally with faster-whisper at word level and returns the transcript with the job, free, with no watermark and no cap.',
-      },
-    ],
-  }
-}
-
-/* Reviews intent for a competitor. Written as product facts plus the recurring
- * themes in public reviews: no invented quotes and no star rating, because a
- * rating we cannot verify is exactly the kind of thing this site refuses to
- * publish elsewhere. */
-const submagicReview = () => {
-  const c = COMPETITORS.submagic
-  const tierRows = c.tiers.map(([n, d]) => `<tr><td class="os">${esc(n)}</td><td>${esc(d)}</td></tr>`).join('')
-  const faq = [
-    {
-      q: 'Is Submagic worth it?',
-      a: 'For captions, yes: it is the strongest caption styler in this category, with B-roll, zooms and silence removal around it. For clipping long videos it is a newer feature (Magic Clips) inside a tool metered per video, with each video capped at 2, 5 or 30 minutes depending on the plan, so check your source length against the plan before you buy.',
-    },
-    {
-      q: 'Can Submagic clip long videos?',
-      a: 'Yes, with Magic Clips: paste a YouTube link or upload a long video and it returns short clips. Its pricing page does not publish a separate Magic Clips allowance, while every plan caps the length of each video (2 minutes on Starter, 5 on Pro, 30 on Business).',
-    },
-    {
-      q: 'Does Submagic have a free plan?',
-      a: 'No. It offers a trial with no credit card, then plans from $12/month billed yearly ($19 month to month). OpenShorts has a free plan (first video up to 60 minutes, then 20 minutes a month) and is free with no cap when self-hosted.',
-    },
-    {
-      q: 'What is a free alternative to Submagic?',
-      a: 'OpenShorts, self-hosted: MIT-licensed, free, no watermark and no cap, with moment detection, 9:16 reframing and word-level burned-in captions in the same pipeline. Its caption presets are plainer than Submagic\'s; that is the honest trade.',
-    },
-  ]
-  return {
-    path: '/submagic-reviews',
-    facts: c.facts,
-    title: 'Submagic Review 2026: Pricing, Captions & Alternative',
-    description:
-      'Submagic review, October 2026: top-tier captions, Magic Clips, no free plan, from $12/month yearly ($19 monthly), per-video caps, and an alternative.',
-    h1: 'Submagic review 2026: pricing, captions, Magic Clips and the catch',
-    lede: checkedLede(c, 'submagic.co/pricing'),
-    relatedTitle: 'Related comparisons',
-    breadcrumb: [
-      { name: 'Alternatives', path: '/alternatives' },
-      { name: 'Submagic', path: '/alternatives/submagic' },
-      { name: 'Review' },
-    ],
-    published: '2026-09-17',
-    updated: c.checked,
-    tldr: [
-      'The recurring theme across public reviews is the same one the product page leads with: the caption styling is the best in this category, and the presets are why people stay.',
-      'Submagic now also clips long videos with Magic Clips. The catch is the meter: every plan counts videos and caps each one\'s length (2, 5 or 30 minutes), and there is no free plan, only a trial.',
-      'OpenShorts is built the other way round, clipping-first: moment detection, 9:16 reframing with two-speaker and screencast layouts, and word-level captions, free when self-hosted and from $12/month hosted. Its caption designs are plainer than Submagic\'s, and that is the real trade.',
-    ],
-    body: `
-<h2>What Submagic is for</h2>
-<p>Submagic started as a caption styler and is still built around captions. You
-bring a video, it transcribes it and burns in animated, well-designed captions
-with emoji and keyword highlighting, and around that it adds B-roll, auto zooms,
-hook titles and silence and bad-take removal. Since then it has added
-<strong>Magic Clips</strong>, which takes a long video or a YouTube link and
-returns short clips, so it is no longer only the second half of a clipping
-workflow.</p>
-
-<h2>What the reviews consistently praise</h2>
-<p>The caption library and the speed on short inputs come up in almost every
-public review. If caption design is the reason you are shopping, the
-recommendation is straightforward and it is not ours.</p>
-
-<h2>How the workflow compares</h2>
-${flowCompare(
-  {
-    title: 'Submagic',
-    steps: [
-      'Upload a video or paste a link',
-      'Captions transcribed and styled',
-      'Optional: Magic Clips cuts a long video into clips',
-      { text: 'Pick a template, B-roll and zooms' },
-      { text: 'Export each video' },
-    ],
-  },
-  OS_LANE
-)}
-
-<h2>Where it is weaker</h2>
-<p>${esc(c.gotcha)}</p>
-<p>The clipping side is younger than the captions. Submagic does not publish how
-Magic Clips picks moments or how it reframes multi-person footage, and it cannot
-be self-hosted, so a per-video meter is the only way to buy it.</p>
-
-<h2>Submagic pricing in ${esc(c.checked.slice(0, 4))}</h2>
-<p class="checked">Checked ${esc(c.checked)} on the vendor's public pricing page. Vendors change tiers without notice.</p>
-<table>
-<thead><tr><th>Plan</th><th>What it includes</th></tr></thead>
-<tbody>${tierRows}</tbody>
-</table>
-<p>Every tier is metered in videos per month with a cap on each video's length.
-For a podcast that is the number to check first: on the self-serve plans only
-Business allows a 30-minute video.</p>
-
-<h2>Is Submagic free?</h2>
-<p>No. There is no free plan, only a trial with no credit card. The cheapest
-plan is Starter at $12/month billed yearly, or $19 month to month, for 15 videos
-of up to 2 minutes each, without a watermark.</p>
-
-<h2>What a clipping-first tool produces</h2>
-<p>For comparison, a real OpenShorts clip next to its source:</p>
-${demoBlock()}
-
-<h2>The verdict</h2>
-<p>Submagic is the right buy if captions are your product and your videos are
-short. If you are starting from long recordings, compare what Magic Clips does
-with your footage against a clipping-first tool before committing to a yearly
-plan. OpenShorts does the clipping in depth and loses on exactly the axis
-Submagic wins on: caption design. The side-by-side table, when to stay and how
-to move are on the <a href="/alternatives/submagic">Submagic alternative
-page</a>.</p>
-<div class="note"><span class="label">On star ratings</span><p>We do not publish
-an aggregate score for a competitor. The numbers on the software directories move
-monthly and we would be quoting a snapshot as if it were a fact. Check them at the
-source if a rating is what you want; the product description above does not
-depend on one.</p></div>
-
-${faqBlock(faq)}
-
-${sources([
-  `Submagic plans and limits checked ${esc(c.checked)} on submagic.co/pricing; Magic Clips on submagic.co/features/magic-clips.`,
-  `OpenShorts pipeline stages in the project source at <a href="${SITE.repo}" rel="noopener">github.com/mutonby/openshorts</a>.`,
-])}
-`,
-    faq,
-  }
-}
-
-/* Reading order for the comparison cluster, used by the Spanish index and by
- * relatedFor's blurbs. Kept next to the pages it describes so a new comparison
- * has one obvious place to register. */
 const COMPARISON_INDEX = [
   {
     path: '/alternatives/opus-clip',
@@ -2460,24 +2256,14 @@ const COMPARISON_INDEX = [
     blurb: 'El plan gratuito (60 créditos, 720p, marca de agua), los planes de pago y la API.',
   },
   {
-    path: '/vizard-ai-video-to-text',
-    title: 'Vizard AI: vídeo a texto',
-    blurb: 'Transcripción, subtítulos y clips: qué es cada cosa y cuánto cuesta.',
-  },
-  {
     path: '/alternatives/klap',
     title: 'Klap, comparado',
     blurb: 'La vía más rápida de URL a clip, y lo que se pierde por el camino.',
   },
   {
     path: '/alternatives/submagic',
-    title: 'Submagic, comparado',
-    blurb: 'Subtítulos primero; ahora también recorta vídeos largos con Magic Clips.',
-  },
-  {
-    path: '/submagic-reviews',
-    title: 'Análisis de Submagic',
-    blurb: 'Subtítulos de primera, Magic Clips y un medidor por vídeo con límite de duración.',
+    title: 'Submagic: análisis y alternativa',
+    blurb: 'Subtítulos primero, Magic Clips con límite por vídeo, sin plan gratis, y la alternativa abierta.',
   },
   {
     path: '/alternatives/vidyo-ai',
@@ -2534,7 +2320,7 @@ const alternativasIndex = () => {
     updated: '2026-10-05',
     tldr: [
       'OpenShorts es la única herramienta de esta categoría con código abierto y autoalojable: MIT, se ejecuta con Docker en tu propia máquina y no lleva marca de agua ni límite de uso.',
-      `Los planes de pago más baratos, comprobados el ${esc(OPUS.checked)}: 2short.ai $9,90/mes, OpenShorts Cloud $12/mes con pago mensual, Submagic $12, Klap $14 y Vizard $14,50 al mes con pago anual, y Opus Clip $15/mes. OpenShorts autoalojado cuesta $0.`,
+      `Los planes de pago más baratos, comprobados el ${esc(OPUS.checked)}: 2short.ai $9,90/mes, OpenShorts Cloud $12/mes con pago mensual, Submagic $12, Klap $14,50 y Vizard $14,50 al mes con pago anual, y Opus Clip $15/mes. OpenShorts autoalojado cuesta $0.`,
       'Las herramientas no son equivalentes: Submagic es un editor de subtítulos que añadió recortes, Quso y SendShort son suites donde recortar es una función más y Vizard espera que edites en su línea de tiempo. Cada comparativa de abajo dice dónde gana de verdad.',
     ],
     cta: {
@@ -2616,7 +2402,7 @@ const gtaClips = () => ({
   tldr: [
     'A GTA 5 stream is four to eight hours of 16:9 gameplay with a webcam box in one corner. OpenShorts reads the whole VOD, picks the moments worth posting out of what was said, and reframes each one so the gameplay keeps its full width and the facecam is enlarged underneath it instead of cropped away.',
     'Length is what makes this expensive everywhere else. Tools in this category bill one credit per minute of source you import, so a single eight-hour stream is 480 minutes: more than the 300 minutes a $29/month Opus Clip Pro plan includes (checked 2026-07-27). Self-hosted OpenShorts has no meter at all; the hosted edition starts at $12/month.',
-    'Gameplay with no commentary is handled too, and it is where most clippers stop: when a stream has no usable speech OpenShorts switches by itself to a vision pass where Gemini watches the footage and picks the moments, instead of failing on an empty transcript. The switch is automatic, with one practical ceiling noted below.',
+    'Gameplay with no commentary is handled too, and it is where most clippers stop: when a stream has no usable speech OpenShorts switches by itself to a vision pass where Gemini watches the footage and picks the moments, instead of failing on an empty transcript. The switch is automatic, and long silent captures are watched in stretches rather than rejected.',
   ],
   body: `
 <h2>Why GTA clips break a normal auto-clipper</h2>
@@ -2627,7 +2413,8 @@ keeps Los Santos and drops the minimap, the kill feed and the chat. The only
 face is a small webcam box pinned to a corner, so a face tracker either ignores
 it or, worse, latches onto a pedestrian NPC. And the source is not eight minutes
 long, it is eight hours. Those are three different problems and each one has its
-own answer below.</p>
+own answer below. (GTA 6, which launches on consoles only, has its own page:
+<a href="/gta-6-clips">GTA 6 clips</a>.)</p>
 
 <h2>How the webcam inset layout works</h2>
 <p>The OBS layout almost every GTA streamer uses, gameplay full screen with the
@@ -2655,8 +2442,11 @@ inside it.</p></div>
 five-car pileup means what it means across the whole width of the frame, and
 cropping to a vertical column deletes the half that explains it. OpenShorts
 measures how wide the meaningful content is and routes on that: content spanning
-more than 85% of the frame renders as WIDE, which keeps the full width intact
-over a blurred backdrop rather than side-cropping it. Content that leaves room
+more than 85% of the frame renders as WIDE. A full-width strip in a vertical
+frame is under a third of its height and unreadable on a phone, so WIDE zooms
+about 1.3 times instead: roughly three quarters of the width, the crop slid
+toward where the motion is (a still HUD or minimap never pulls it), with the
+hook above the picture and the captions below it. Content that leaves room
 beside it, a GTA RP scene playing out on one side of the screen for instance,
 gets stacked over the presenter instead.</p>
 <p>Width is the gate rather than coverage because width is what survives
@@ -2696,29 +2486,34 @@ with no audio track at all, and footage whose transcript comes back under 8
 words or under 5 words per minute (music-only streams, a mic that was muted the
 whole session), both trip the same branch: the video itself goes to Gemini,
 which watches it and returns the same 3 to 15 moments in the same 15 to 60
-second band as the transcript path. Everything downstream is identical, layouts
+second band as the transcript path (more for a long recording: at least one
+for every five minutes past half an hour, up to 60). Everything downstream is identical, layouts
 and inset detection included. The one difference is that the clips come out
 without captions, which is correct rather than a bug: there is no speech to
 caption.</p>
-<p class="note"><span class="label">The one ceiling worth knowing</span>
+<p class="note"><span class="label">How long silent footage is handled</span>
 This is the single stage that sends Gemini the footage instead of a handful of
-frames, and Gemini bills video at roughly 300 tokens per second. An hour of
-gameplay is around 1.08 million tokens, which does not fit a 1 million token
-context window, and there is no length guard in front of it: a silent eight-hour
-VOD will fail at the model rather than politely. So for silent footage, hand it
-the session or the segment you care about rather than the full stream. With
-commentary the ceiling does not exist, because the transcript path never uploads
-the video at all.</p>
+frames, and Gemini counts video at roughly 300 tokens per second, so an hour of
+gameplay is already around a million tokens. A long silent capture is therefore
+watched in stretches of up to 40 minutes, each sent as a small low-resolution
+copy, and the picks from every stretch are ranked together into one list. A job
+watches up to eight stretches, a little over five hours; past that only the
+first five hours are clipped. Minutes are billed on the length you import, so
+for silent footage the session or segment you care about is still the cheaper
+input. With commentary none of this applies, because the transcript path never
+uploads the video at all.</p>
 
 <h2>Whose footage can you clip?</h2>
 <p>Yours, and footage you have permission for. Your own streams and recordings,
 your RP server co-stars' VODs with their blessing, clients' channels you manage.
 Two separate rights questions apply to GTA clips and they have different
 answers: the <strong>recording</strong> belongs to whoever streamed it, and the
-<strong>game footage</strong> is covered by Rockstar Games' own policy on fan
-videos, which has historically permitted gameplay videos monetised through the
-platforms' standard ad programs. That is their policy and it can change, so
-check the current version rather than taking this page's word for it. Reuploading
+<strong>game footage</strong> is covered by Rockstar Games' policy on posting
+its material. As of November 2026 that policy says Take-Two generally does not
+object to non-commercial use that does not spoil the plot, defines
+non-commercial as not making money through the footage, and reserves the right
+to take material down. That is their policy and it can change, so check the
+current version rather than taking this page's word for it. Reuploading
 another streamer's clips without permission is the one case that is clearly not
 fine, and the platforms strike it.</p>
 
@@ -2737,7 +2532,7 @@ ${faqBlock([
   },
   {
     q: 'Does it work on gameplay with no commentary?',
-    a: 'Yes, and it switches by itself. Footage with no audio track, or whose transcript comes back under 8 words or under 5 words per minute, goes down a vision pass instead: Gemini watches the footage and returns the same 3 to 15 moments, with the same layouts and inset detection after it. The clips come out without captions, since there is no speech to caption. The practical limit is length, because that pass sends Gemini the video rather than a few frames: give it the session you care about, not a silent eight-hour VOD.',
+    a: 'Yes, and it switches by itself. Footage with no audio track, or whose transcript comes back under 8 words or under 5 words per minute, goes down a vision pass instead: Gemini watches the footage and returns the same 3 to 15 moments (more for a long capture: at least one for every five minutes past half an hour, up to 60), with the same layouts and inset detection after it. The clips come out without captions, since there is no speech to caption. A long silent capture is watched in stretches of up to 40 minutes, up to a little over five hours per job; giving it only the session you care about costs fewer minutes.',
   },
   {
     q: 'Is it free for streamers?',
@@ -2751,6 +2546,8 @@ ${sources([
   'Silent-footage thresholds (8 words, 5 words per minute) and the vision fallback are in <code>main.py</code>; Gemini video token rates from Google\'s published pricing.',
   `Inset, WIDE and screencast layout implementations in the project source at <a href="${SITE.repo}" rel="noopener">github.com/mutonby/openshorts</a>.`,
 ])}
+
+${trademarkNote('Grand Theft Auto, GTA, Rockstar Games and Twitch', 'Rockstar Games, Take-Two Interactive or Twitch')}
 `,
   faq: [
     {
@@ -2802,7 +2599,7 @@ ${sources([
         {
           '@type': 'HowToStep',
           name: 'Review the reframed clips',
-          text: 'Gameplay with a corner webcam renders as gameplay full width on top and the enlarged facecam below; full-frame action keeps its full width over a blurred backdrop. Subtitles are burned in from the word-level transcript.',
+          text: 'Gameplay with a corner webcam renders as gameplay full width on top and the enlarged facecam below; full-frame action is zoomed around the motion, keeping roughly three quarters of the width. Subtitles are burned in from the word-level transcript.',
         },
         {
           '@type': 'HowToStep',
@@ -2810,6 +2607,528 @@ ${sources([
           text: 'Download the clips or post them directly to TikTok, YouTube Shorts and Instagram Reels from the dashboard or the API.',
         },
       ],
+    },
+  ],
+})
+
+/* Answer-first sections: each question as an H2 phrased the way people ask
+ * it, a self-contained answer of about 40 to 60 words right under it (the
+ * part an engine lifts), then the detail. The same question and answer feed
+ * the FAQPage node, so the schema never says anything the page does not. */
+const qaSections = (items) => items
+  .map((i) => `<h2>${esc(i.q)}</h2>\n<p><strong>${esc(i.a)}</strong></p>\n${i.detail || ''}`)
+  .join('\n\n')
+const qaFaq = (items) => items.map(({ q, a }) => ({ q, a }))
+
+/* Facts about consoles, capture tools and platforms quoted on the gaming
+ * pages, each with the date it was read on the vendor's own page. */
+const GAMING_CHECKED = '4 November 2026'
+const PS5_CAPTURE_URL = 'https://www.playstation.com/en-us/support/games/capture-ps5-gameplay-screenshots/'
+const PS5_APP_URL = 'https://www.playstation.com/en-us/support/games/ps5-game-captures-ps-app/'
+const PS5_GALLERY_URL = 'https://www.playstation.com/en-us/support/games/ps5-media-gallery-view-screenshots/'
+const XBOX_SHARE_URL = 'https://support.xbox.com/en-US/help/hardware-network/accessories/controller-share-button'
+const XBOX_ONEDRIVE_URL = 'https://news.xbox.com/en-us/2023/09/27/bonus-xbox-update-for-september/'
+const YT_SHORTS_URL = 'https://support.google.com/youtube/answer/12779649'
+const REELS_URL = 'https://www.socialmediatoday.com/news/instagram-officially-expands-reels-length-3-minutes/737766/'
+
+/* /gta-6-clips: written before launch (19 November 2026), so nothing on it is
+ * about GTA 6 gameplay. What is new and true is where the footage comes from:
+ * the game ships on PS5 and Xbox Series X|S only, so a large share of it will
+ * be console captures with no facecam and often no voice, next to the usual
+ * stream VODs. The page answers the questions people ask at launch (record on
+ * a console, get the file off it, make it vertical, how long, will Rockstar
+ * take it down), each with the vendor's own page cited and dated.
+ */
+/* Twitch Autopilot and the viewer-clips signal, shared by the gaming pages.
+ * The rules are cloud/autopilot.py (DAILY_AUTO_LIMIT, MAX_VIDEO_AGE, is_live,
+ * twitch_stretch) and twitch_signals.py (promote_hot_windows: up to a third of
+ * the shortlist); if they change, change these. */
+const TWITCH_AUTOPILOT_UPDATED = '2026-11-07'
+const TWITCH_VIEWER_CLIPS = `When the link is a Twitch VOD, OpenShorts also
+reads the clips your viewers made from that broadcast, when they were made and
+how many views each got, and makes sure the stretches clipped most reach the
+final pick (up to a third of the shortlist). The rest is still chosen from the
+transcript, so a moment nobody clipped can still win.`
+const TWITCH_AUTOPILOT_ANSWER = 'Yes, on the paid plans. Connect Twitch in the Autopilot tab and it checks for new past broadcasts about once an hour, waits until a stream has ended, and clips it: one automatic video a day, only broadcasts from after you switch it on. Instead of the first minutes, it clips the stretch your viewers clipped most.'
+const TWITCH_AUTOPILOT_DETAIL = `<p>Autopilot clips up to the cap you set per
+video (10 to 90 minutes, 30 by default), so a six-hour stream cannot empty your
+plan. Those minutes are not the first ones, which are usually the "starting
+soon" screen: Autopilot asks Twitch for the clips viewers made from the
+broadcast and takes the stretch holding the most clip views, starting a minute
+before the first of them. A stream with no viewer clips is clipped from the
+start. Broadcasts older than 3 days are not picked up automatically, and you can
+still clip up to 5 more a day by hand from the same tab.</p>
+<p>The Twitch connection is read-only: Autopilot lists your past broadcasts and
+never posts anything to Twitch. With autopublish on, the best clips of each
+stream go out one a day on TikTok, Instagram and YouTube Shorts. The
+<a href="/platforms/youtube#autopilot">Autopilot section of the YouTube clipper</a> has the full rules.</p>`
+
+/* Official trailers, embedded from the publishers' own YouTube channels
+ * (uploader checked with YouTube oEmbed, embeddable and not age-gated, 7 Nov
+ * 2026). youtube-nocookie and loading=lazy: nothing loads from YouTube until
+ * the reader scrolls to it. */
+const ytEmbed = (id, title, caption) => `<figure class="video">
+<iframe src="https://www.youtube-nocookie.com/embed/${id}" title="${esc(title)}" loading="lazy"
+  allow="accelerometer; encrypted-media; gyroscope; picture-in-picture; fullscreen"
+  referrerpolicy="strict-origin-when-cross-origin" allowfullscreen></iframe>
+<figcaption>${caption}</figcaption>
+</figure>`
+
+/* How a 16:9 game recording becomes 9:16, drawn to the real geometry on a
+ * 1080x1920 frame: INSET puts the full-width screen (608 px) over the webcam
+ * band (camera_inset.inset_filtergraph, 16:9 webcam = 608 px) on a blurred
+ * backdrop; WIDE keeps ~77% of the width at ~41% of the height, between the
+ * hook and the captions, slid toward the motion (screencast_layout.wide_crop). */
+const gameLayoutDiagram = (caption) => `<figure class="diagram">
+<svg viewBox="0 0 400 605" role="img" aria-labelledby="gld-t gld-d" style="font-family:var(--body)">
+<title id="gld-t">How a 16:9 game recording becomes a vertical clip</title>
+<desc id="gld-d">A 16:9 recording with the action in the middle, a minimap in the bottom left corner and a facecam in the top right. With a facecam, INSET puts the whole game width on top and the face enlarged below. Without one, WIDE keeps about three quarters of the width, zoomed and slid toward the action, so the minimap falls outside.</desc>
+<text x="10" y="18" fill="var(--ink2)" font-size="13">Your 16:9 recording</text>
+<rect x="10" y="28" width="380" height="214" rx="4" fill="var(--paper2)" stroke="var(--rule2)"/>
+<rect x="176" y="81" width="131" height="83" rx="6" fill="var(--brass)" opacity=".85"/>
+<text x="241" y="127" fill="var(--paper)" font-size="13" text-anchor="middle">action</text>
+<rect x="22" y="182" width="47" height="47" rx="3" fill="var(--paper3)" stroke="var(--rule2)"/>
+<text x="45" y="209" fill="var(--muted)" font-size="11" text-anchor="middle">map</text>
+<rect x="309" y="40" width="71" height="40" rx="3" fill="var(--ok)" opacity=".8"/>
+<text x="344" y="64" fill="var(--paper)" font-size="11" text-anchor="middle">facecam</text>
+<rect x="98" y="29" width="291" height="212" fill="none" stroke="var(--brass)" stroke-width="2" stroke-dasharray="7 5"/>
+<text x="10" y="262" fill="var(--muted)" font-size="12">Dashed: the WIDE crop, about three quarters of the width</text>
+<rect x="30" y="290" width="150" height="267" rx="6" fill="var(--paper3)" stroke="var(--rule2)"/>
+<rect x="30" y="339" width="150" height="84" fill="var(--paper2)"/>
+<rect x="95" y="360" width="52" height="33" rx="3" fill="var(--brass)" opacity=".85"/>
+<rect x="35" y="400" width="19" height="19" rx="2" fill="var(--paper3)" stroke="var(--rule2)"/>
+<rect x="148" y="344" width="28" height="16" rx="2" fill="var(--ok)" opacity=".8"/>
+<rect x="30" y="423" width="150" height="84" fill="var(--ok)" opacity=".8"/>
+<text x="105" y="470" fill="var(--paper)" font-size="13" text-anchor="middle">face, enlarged</text>
+<rect x="220" y="290" width="150" height="267" rx="6" fill="var(--paper3)" stroke="var(--rule2)"/>
+<rect x="240" y="334" width="110" height="20" rx="10" fill="var(--rule2)"/>
+<text x="295" y="348" fill="var(--ink2)" font-size="11" text-anchor="middle">hook</text>
+<rect x="220" y="369" width="150" height="109" fill="var(--paper2)"/>
+<rect x="260" y="396" width="67" height="43" rx="4" fill="var(--brass)" opacity=".85"/>
+<text x="293" y="422" fill="var(--paper)" font-size="12" text-anchor="middle">action</text>
+<rect x="245" y="492" width="100" height="18" rx="4" fill="var(--rule2)"/>
+<text x="295" y="505" fill="var(--ink2)" font-size="11" text-anchor="middle">captions</text>
+<text x="105" y="578" fill="var(--ink)" font-size="13" text-anchor="middle">INSET: with a facecam</text>
+<text x="105" y="596" fill="var(--muted)" font-size="11" text-anchor="middle">whole game width, face below</text>
+<text x="295" y="578" fill="var(--ink)" font-size="13" text-anchor="middle">WIDE: no facecam</text>
+<text x="295" y="596" fill="var(--muted)" font-size="11" text-anchor="middle">about 1.3x, slid to the motion</text>
+</svg>
+<figcaption>${caption}</figcaption>
+</figure>`
+
+const GTA6_LAUNCH = '19 November 2026'
+const GTA6_CHECKED = GAMING_CHECKED
+const ROCKSTAR_LAUNCH_URL = 'https://www.rockstargames.com/newswire/article/ak3ak31a49a221/grand-theft-auto-vi-is-now-set-to-launch-november-19-2026'
+const ROCKSTAR_TIMES_URL = 'https://support.rockstargames.com/articles/29jV3Cv2cCgvwM1XgtMO5o/grand-theft-auto-vi-regional-pre-load-and-release-times-on-playstation-5-and-xbox-series-x-or-s'
+const ROCKSTAR_POLICY_URL = 'https://support.rockstargames.com/articles/7bNaeoMFTV0iUDGhStTXvz/policy-on-posting-copyrighted-rockstar-games-material'
+
+const gta6Steps = [
+  ['Bring the footage', 'Paste a Twitch VOD link (twitch.tv/videos/...), a Twitch clip of 45 seconds or more, or a YouTube link, or upload the capture from your console or capture card. Footage needs at least 45 seconds of material.'],
+  ['Pick the stretch', 'For a long session, use "clip only part of it" to set a start and an end. Only that stretch is downloaded, analysed and billed.'],
+  ['Leave the layout on auto', 'With the vertical layout on auto (the default; "layouts": ["auto"] on the API) a facecam in a corner becomes INSET, and full-frame action becomes WIDE, zoomed around the motion.'],
+  ['Let the AI pick the moments', 'With commentary, Gemini ranks the transcript for stretches that stand alone. With almost no speech, Gemini watches the footage instead. Either way the clips are 15 to 60 seconds and 9:16.'],
+  ['Check for spoilers, then post', 'Review each clip, then download it or post it to TikTok, YouTube Shorts and Instagram Reels from the dashboard or the API. The AI does not know what counts as a story spoiler.'],
+]
+
+const gta6Qa = [
+  {
+    q: 'How do I record GTA 6 on PS5?',
+    a: 'Press the Create button while you play. Save Recent Gameplay keeps anywhere from the last 15 seconds to the last hour, and Start New Recording records up to an hour. The capture options can include your microphone and voice chat, and 4K recording with a compatible display. Then upload the file to OpenShorts.',
+    detail: `<p>That is Sony's own description of the PS5 capture menu (checked
+${GAMING_CHECKED}). Two settings matter for clipping. <strong>Microphone
+audio</strong>: if you talk while you play, include it, because OpenShorts picks
+moments from what is said; without speech it watches the footage instead, and
+those clips have no captions. Sony asks you to check with the people in voice
+chat before you record them. <strong>Resolution</strong>: a 4K capture is a
+larger file and does not go through the PlayStation App upload described
+below, so for clipping, 1080p is the easier format to move off the console.</p>`,
+  },
+  {
+    q: 'How do I record GTA 6 on Xbox Series X|S?',
+    a: 'Hold the Share button on the controller to save the gameplay that just happened; a single press takes a screenshot. Those are the default actions and you can remap them. Clip length, resolution and where captures are saved are set under Settings, Preferences, Capture and share. Then copy the file off the console and upload it to OpenShorts.',
+    detail: `<p>How long one Xbox clip can be depends on the capture resolution and on
+whether the console captures to its internal storage or to an external drive,
+and Microsoft has changed those limits over the years, so check the current
+values in the capture settings on your console rather than a number on a web
+page. For a full session with commentary and a facecam, a capture card into a
+PC running OBS avoids the console's limits altogether and gives you the
+corner-webcam layout described further down.</p>`,
+  },
+  {
+    q: 'How do I get GTA 6 clips from my PS5 or Xbox to my phone or PC?',
+    a: 'On PS5, turn on Auto-Upload: captures up to 1080p and 3 minutes long appear in the PlayStation App for 14 days, and you download them from there. Longer or 4K captures go by USB drive from the Media Gallery. On Xbox, captures can back up to OneDrive automatically, or be copied to a USB drive.',
+    detail: `<p>The PlayStation App route needs the console linked to the app and left in
+rest mode with the internet connection kept on (Sony, checked
+${GAMING_CHECKED}). Its 3-minute ceiling is the one that matters for GTA 6: a
+whole mission or chase will not fit, so for anything longer, copy it to a USB
+drive (Media Gallery, then Copy to USB Drive) and upload it from your PC. On
+Xbox, the Captures app can bulk upload to OneDrive and keep future captures
+backed up there (Xbox Wire, September 2023). Once the file is on your phone or
+PC, upload it to OpenShorts from the browser.</p>`,
+  },
+  {
+    q: 'How do I turn GTA 6 gameplay into TikToks?',
+    a: 'Upload the capture or paste the stream VOD link into OpenShorts with the vertical layout on auto. It picks the moments worth posting, cuts each into a 15 to 60 second 9:16 clip, keeps your facecam if the footage has one, and burns in captions when there is speech. Post to TikTok, Shorts and Reels from the dashboard, or download.',
+    detail: `${ol(gta6Steps.map(([n, t]) => `<strong>${esc(n)}.</strong> ${esc(t)}`))}`,
+  },
+  {
+    q: 'How does 16:9 GTA 6 gameplay fit a vertical clip?',
+    a: 'It depends on what is in the frame. With your webcam in a corner, the clip renders as INSET: the gameplay across the full width on top, your face enlarged below. With no face and action across the frame, it renders as WIDE: zoomed about 1.3 times, keeping roughly three quarters of the width, slid toward the motion.',
+    detail: `<p>A centre crop of a 16:9 frame keeps a narrow slice of the map and throws
+the rest away, including your face when it sits in a corner. With the vertical
+layout on <strong>auto</strong>, OpenShorts looks for a webcam box by its
+geometry: a subject that is small, off centre and still between samples. The
+<a href="/gta-5-clips">GTA 5 clips</a> page explains how that detector was
+measured. A console capture has no face at all, and the moment worth posting is
+usually spread across the frame: a chase, a crash, a shootout. WIDE zooms so
+the picture fills the space between the hook and the captions instead of
+sitting in a thin strip, and slides the crop toward the motion. Edge HUD such as
+the minimap can fall outside it; the action stays in.</p>
+${gameLayoutDiagram('The two gameplay layouts, drawn to scale on a 1080 x 1920 frame. A facecam in a corner picks INSET; full-frame action with no face picks WIDE.')}`,
+  },
+  {
+    q: 'What is the best length for a GTA 6 TikTok or Short?',
+    a: 'There is no single best length. OpenShorts cuts 15 to 60 seconds by default, because most moments that stand on their own fit in that, and you can raise the maximum to 180 seconds. YouTube Shorts and Instagram Reels accept up to 3 minutes, and TikTok accepts longer uploads. Keep the chase, cut the drive to it.',
+    detail: `<p>Set the range in the advanced options before the job runs: the minimum
+anywhere from 5 to 175 seconds and the maximum from 10 to 180. After the job,
+the clip editor trims or extends a clip on word boundaries without using
+minutes. Shorts' 3-minute limit is from YouTube's help pages (checked 28
+October 2026); Instagram raised Reels to 3 minutes in January 2025.</p>`,
+  },
+  {
+    q: 'How do I clip a GTA 6 stream?',
+    a: 'Paste the VOD link: the twitch.tv/videos/ address of the past broadcast, a Twitch clip of 45 seconds or more, or the YouTube link of the stream. OpenShorts reads what you said across the whole stream, picks the passages that stand alone and cuts them into vertical clips. A channel page is the live channel, not a recording.',
+    detail: `<p>With commentary on, moment picking reads the transcript, so a four-hour
+stream is analysed the same way as a forty-minute one. On a long stream, clip it
+in parts (one job per hour, or just the stretch you know was good) and you get
+more candidates for fewer minutes. ${TWITCH_VIEWER_CLIPS} The
+<a href="/platforms/twitch">Twitch clip maker</a> page covers VODs, chat
+overlays and long streams in more detail.</p>`,
+  },
+  {
+    q: 'Can OpenShorts clip my GTA 6 streams automatically?',
+    a: TWITCH_AUTOPILOT_ANSWER,
+    detail: TWITCH_AUTOPILOT_DETAIL,
+  },
+  {
+    q: 'What GTA 6 moments work as shorts?',
+    a: 'Moments a stranger gets in a few seconds: a chase that ends badly, a heist that goes wrong, a fail, a loud reaction, an argument with the people you play with. A long drive across the map or a menu does not. Commentary gives the AI the most to work with; with none, it judges from what happens on screen.',
+    detail: `<p>Nobody has GTA 6 footage before ${GTA6_LAUNCH}, so that list comes
+from GTA 5 streams, where the clips that travel are the same kinds of moment. The
+picker has no game-specific rules: it ranks every stretch of the transcript for
+how well it would play to someone who was not there, and with no speech it
+watches the footage instead. Story moments are the exception to keep out: see
+the spoiler rule below.</p>`,
+  },
+  {
+    q: 'Does it work with no commentary?',
+    a: 'Yes. When the footage has no audio track, or its transcript comes back under 8 words in total or under 5 words a minute, OpenShorts switches by itself to a vision pass where Gemini watches the footage and picks the moments. Those clips have no captions, because there is no speech to caption. Layouts work the same.',
+    detail: `<p>Long silent footage is watched in stretches of up to 40 minutes, and the
+picks from every stretch are ranked together into one list. A job watches up to
+eight stretches, a little over five hours; past that only the first five hours
+are clipped. It is still worth handing it the session you care about rather than
+everything you recorded: on OpenShorts Cloud minutes are billed on source
+length, so three hours of free roam costs three hours whether or not anything
+happened in it. Use <strong>clip only part of it</strong> to set a start and an
+end, or trim the capture in the PS5 Media Gallery before you copy it off.</p>`,
+  },
+  {
+    q: 'Will Rockstar take down my GTA 6 videos?',
+    a: `It can. Rockstar's policy on posting its material (checked ${GAMING_CHECKED}) is written for occasional, non-commercial use, says videos must not spoil the story, and says footage from leaked copies posted before release is taken down. Take-Two decides case by case and can change the policy, so read the current version before you monetise anything.`,
+    detail: `<p>The <a href="${ROCKSTAR_POLICY_URL}" rel="noopener">policy on posting
+copyrighted Rockstar Games material</a> is one policy for all Rockstar games
+rather than one written for GTA VI. Its spoiler rule covers an ending, or story
+cutscenes cut together on their own. In launch week that rule is the one most
+likely to matter, and the AI that picks moments does not know what counts as a
+spoiler: review the clips before you post them.</p>
+<p>The game footage is one rights question; the <strong>recording</strong> is
+another. It belongs to whoever streamed or captured it: clip your own captures
+and streams, and footage whose owner said yes, such as a streamer you edit for.
+Never clip another streamer without permission; reuploads are what the platforms
+strike.</p>`,
+  },
+  {
+    q: 'Will GTA RP clips work on GTA 6?',
+    a: 'The clipping side is ready: roleplay is mostly dialogue, which is what the transcript picker reads best. Whether and when roleplay servers run on GTA 6 is up to Rockstar and the server communities, and nothing has been announced that this page can point to. Until then, GTA RP clips come from GTA 5 servers.',
+    detail: '<p>The <a href="/gta-5-clips">GTA 5 clips</a> page covers GTA 5 RP streams, which can be clipped today.</p>',
+  },
+  {
+    q: 'Can I clip someone else\'s GTA 6 stream?',
+    a: 'Only with their permission. The VOD belongs to whoever streamed it, and the platforms remove reuploads when the streamer reports them. Clipping for a streamer as their editor, or inside a clipping programme the streamer runs, is fine with their yes. Reposting a stranger\'s launch-day stream as your own is not.',
+    detail: `<p>For a clipper working for a streamer, the workflow is the same as for
+your own stream: paste their VOD link, or have them send you the file. On a long
+launch-day stream, split it into parts or pick the stretch that matters, and
+review every clip for story spoilers before it goes out under their name.</p>`,
+  },
+  {
+    q: 'How much does it cost to clip GTA 6 footage?',
+    a: `Self-hosted OpenShorts is free and open source under MIT, with no meter and no watermark. OpenShorts Cloud clips your first video free up to 60 minutes, then ${CLOUD.freeMinutes} minutes a month with a watermark; paid plans start at $${CLOUD.lowPrice}/month for ${STARTER.monthly.minutes} minutes of source video, and edits on the clips are not counted.`,
+    detail: pricingParagraph('console'),
+  },
+]
+
+const gta6Clips = () => ({
+  path: '/gta-6-clips',
+  title: withBrand('GTA 6 Clips: Make TikToks From Your Streams'),
+  description:
+    `Turn GTA 6 streams and PS5 or Xbox captures into TikToks, Shorts and Reels: facecam kept, silent gameplay handled. From $${CLOUD.lowPrice}/month, or self-host free.`,
+  h1: 'Make GTA 6 clips: turn your streams and console captures into TikToks',
+  lede: `OpenShorts turns GTA 6 footage into vertical clips: paste your Twitch or YouTube VOD, or upload a console capture, and it picks the moments worth posting and cuts them into 15 to 60 second 9:16 clips for TikTok, YouTube Shorts and Instagram Reels. Your first video is free up to 60 minutes (watermarked, no card); no watermark from $${CLOUD.lowPrice}/month, or self-host it free under MIT.`,
+  breadcrumb: [{ name: 'Use cases', path: '/use-cases' }, { name: 'GTA 6 clips' }],
+  published: '2026-11-04',
+  updated: TWITCH_AUTOPILOT_UPDATED,
+  pasteLink: { placeholder: 'https://www.twitch.tv/videos/...', label: 'Twitch or YouTube VOD link' },
+  related: ['/gta-5-clips', '/wow-forever-clips', '/platforms/twitch', '/platforms/kick', '/auto-reframe'],
+  tldr: [
+    `Rockstar has set Grand Theft Auto VI to launch on ${GTA6_LAUNCH}, on PlayStation 5 and Xbox Series X|S. No PC version has been announced, so when it launches every GTA 6 clip starts on a console: a capture saved with the PS5 Create button or the Xbox Share button, a recording through a capture card, or a stream VOD.`,
+    'Those sources look different and OpenShorts handles each one differently. A stream with a facecam in a corner becomes gameplay on top and your enlarged face below. Full-frame action is zoomed around the motion. A capture with nobody talking, which describes many console captures, is watched by the model instead of read from a transcript.',
+  ],
+  body: `
+<h2>What is different about GTA 6 footage</h2>
+<p>GTA 5 has been on PC for years, and a lot of its streamed footage comes
+from one: the game and the webcam captured together in OBS, streamed, and
+clipped from the VOD. At GTA 6's launch there is no PC version, so the footage
+arrives in three shapes:</p>
+<ul>
+<li><strong>Console captures.</strong> The PS5 Create button and the Xbox Share button save the game picture and game audio. No facecam, and often no voice: whether your mic or party chat is recorded depends on the console's capture settings.</li>
+<li><strong>Capture card recordings.</strong> The console runs into a PC through a capture card and OBS records it, often with a webcam composited into a corner. It is the usual way to stream a console with a camera.</li>
+<li><strong>Stream VODs.</strong> The past broadcast on Twitch or YouTube, usually several hours long, with your commentary and, if you stream with a camera, a facecam.</li>
+</ul>
+${ytEmbed('VQRLujxTm3c', 'Grand Theft Auto VI Trailer 2', 'Grand Theft Auto VI Trailer 2, from the <a href="https://www.youtube.com/@RockstarGames" rel="noopener">Rockstar Games</a> YouTube channel. Wide, busy, full-frame scenes like these are what a vertical clip has to fit.')}
+<p>Nothing on this page was measured on GTA 6 footage, because until
+${GTA6_LAUNCH} there is none. The layouts and thresholds below were measured on
+GTA 5 and other stream footage, and they do not depend on which game is on
+screen.</p>
+
+${qaSections(gta6Qa)}
+
+<h2>What it does not do</h2>
+<ul>
+<li><strong>It does not clip live.</strong> It works from the VOD or the capture after the session.</li>
+<li><strong>It does not publish to Twitch.</strong> Connecting Twitch to Autopilot only reads your past broadcasts.</li>
+<li><strong>It does not know GTA 6.</strong> It picks moments from what is said or, with no speech, from what is shown; it has no game-specific rules.</li>
+<li><strong>It does not caption silent footage.</strong> No speech means no captions.</li>
+<li><strong>Free clips carry a watermark.</strong> Upgrading removes it from clips already made.</li>
+</ul>
+
+${sources([
+  `Launch date: Rockstar Games Newswire, <a href="${ROCKSTAR_LAUNCH_URL}" rel="noopener">"Grand Theft Auto VI is Now Set to Launch November 19, 2026"</a>. Platforms: Rockstar Support, <a href="${ROCKSTAR_TIMES_URL}" rel="noopener">GTA VI pre-load and release times on PlayStation 5 and Xbox Series X|S</a>. Both checked ${GTA6_CHECKED}.`,
+  `Video policy: Rockstar Support, <a href="${ROCKSTAR_POLICY_URL}" rel="noopener">Policy on posting copyrighted Rockstar Games material</a>, checked ${GTA6_CHECKED}.`,
+  `PS5 capture: PlayStation Support, <a href="${PS5_CAPTURE_URL}" rel="noopener">How to capture gameplay and screenshots on PS5 consoles</a>, <a href="${PS5_APP_URL}" rel="noopener">How to access PS5 game captures on PS App</a> and <a href="${PS5_GALLERY_URL}" rel="noopener">How to view screenshots and video clips on PS5 consoles</a>, checked ${GAMING_CHECKED}.`,
+  `Xbox capture: Xbox Support, <a href="${XBOX_SHARE_URL}" rel="noopener">What's this Share button on my controller?</a>, and Xbox Wire, <a href="${XBOX_ONEDRIVE_URL}" rel="noopener">captures to OneDrive</a> (27 September 2023), checked ${GAMING_CHECKED}.`,
+  `Platform lengths: <a href="${YT_SHORTS_URL}" rel="noopener">YouTube Help: Upload YouTube Shorts</a> (up to 3 minutes), checked 28 October 2026; Instagram Reels up to 3 minutes, announced January 2025, reported by <a href="${REELS_URL}" rel="noopener">Social Media Today</a>.`,
+  'Silent-footage thresholds (8 words, 5 words per minute) and the stretches of the vision pass: <code>main.py</code> and <code>clip_selection.py</code>; inset detection: <code>camera_inset.py</code>; WIDE layout: <code>screencast_layout.py</code>.',
+  `OpenShorts plan minutes: <a href="/pricing">pricing</a>. Source: <a href="${SITE.repo}" rel="noopener">github.com/mutonby/openshorts</a>.`,
+])}
+${trademarkNote('Grand Theft Auto, GTA, Rockstar Games, PlayStation, Xbox and Twitch', 'Rockstar Games, Take-Two Interactive, Sony, Microsoft or Twitch')}
+`,
+  faq: qaFaq(gta6Qa),
+  extraNodes: [
+    {
+      '@type': 'HowTo',
+      '@id': `${SITE.url}/gta-6-clips#howto`,
+      name: 'How to make GTA 6 clips for TikTok, Shorts and Reels',
+      description:
+        'Turn a GTA 6 stream VOD or a PS5, Xbox or capture card recording into vertical 9:16 clips, keeping the facecam when there is one and handling footage with no commentary.',
+      totalTime: 'PT15M',
+      supply: [{ '@type': 'HowToSupply', name: 'A GTA 6 stream VOD link or console capture you have the rights to' }],
+      tool: [{ '@type': 'HowToTool', name: 'OpenShorts (self-hosted with Docker, or OpenShorts Cloud)' }],
+      step: gta6Steps.map(([name, text]) => ({ '@type': 'HowToStep', name, text })),
+    },
+  ],
+})
+
+/* /wow-forever-clips: World of Warcraft: Forever launched on 4 November 2026
+ * (5 November in Europe and Asia-Pacific). The searches around it are about
+ * recording ("how to clip wow gameplay") and the SERP is forum threads, so the
+ * page answers the recording question first, with the tools named and their
+ * own pages cited, and only then what OpenShorts does with the file. Nothing
+ * about Forever itself is stated without a Blizzard (or, for Hardcore timing,
+ * a press) source next to it.
+ */
+const WOW_CHECKED = GAMING_CHECKED
+const WOW_LAUNCH_URL = 'https://news.blizzard.com/en-us/article/24315820/world-of-warcraft-forever-goes-live-globally-november-4'
+const WOW_ANNOUNCE_URL = 'https://worldofwarcraft.blizzard.com/en-us/news/24302093'
+const WOW_WIKI_URL = 'https://warcraft.wiki.gg/wiki/Forever'
+const WOW_HARDCORE_URL = 'https://www.pcgamer.com/games/world-of-warcraft/world-of-warcraft-forever-will-get-a-hardcore-mode-by-winter-say-devs-whichll-be-interesting-given-all-the-new-and-undiscovered-ways-to-die/'
+const WOW_SHACK_URL = 'https://www.shacknews.com/article/150712'
+const BLIZZARD_POLICY_URL = 'https://www.blizzard.com/en-us/legal/2068564f-f427-4c1c-8664-c107c90b34d5/blizzard-video-policy'
+const WOW_RECORDER_URL = 'https://github.com/aza547/wow-recorder'
+const OBS_REPLAY_URL = 'https://obsproject.com/forum/resources/how-to-setup-instant-replay-in-obs-studio.613/'
+const AMD_REPLAY_URL = 'https://www.amd.com/en/resources/support-articles/faqs/DH3-023.html'
+const GAME_BAR_URL = 'https://support.microsoft.com/en-us/help/4026387'
+const MAC_RECORD_URL = 'https://support.apple.com/en-us/102618'
+
+const wowSteps = [
+  ['Bring the recording', 'Paste the twitch.tv/videos/ link of the stream, a Twitch clip of 45 seconds or more, or a YouTube link, or upload the file from OBS, Warcraft Recorder or your GPU\'s replay tool. Sources need at least 45 seconds of material.'],
+  ['Pick the pulls you care about', 'On a long raid night, use "clip only part of it" to set a start and an end around the kill or the wipe. Only that stretch is downloaded, analysed and billed.'],
+  ['Leave the layout on auto', 'A facecam in a corner becomes INSET (game on top, face below); a full-screen fight becomes WIDE, zoomed around the motion.'],
+  ['Let the AI pick the moments', 'With voice chat or commentary, Gemini ranks the transcript for stretches that stand alone. With almost no speech, Gemini watches the footage instead. Clips are 15 to 60 seconds by default.'],
+  ['Review and post', 'Fix a crop or a cut in the clip editor if needed, then post to TikTok, YouTube Shorts and Instagram Reels from the dashboard or the API, or download.'],
+]
+
+const wowQa = [
+  {
+    q: 'How do I record WoW Forever gameplay?',
+    a: 'Use a recorder that keeps a rolling buffer, so you can save a kill after it happens: the replay buffer in OBS Studio, Instant Replay from NVIDIA or AMD, or Xbox Game Bar on Windows. On Windows, Warcraft Recorder records Forever raid encounters on its own. On a Mac, use OBS or Shift-Command-5.',
+    detail: `<ul>
+<li><strong>OBS Studio replay buffer.</strong> Turn on Replay Buffer under Settings, Output, and set a Save Replay hotkey under Settings, Hotkeys. OBS keeps the last stretch in memory and writes it to a file when you press the key. It is also what you stream with, so the webcam lands in the same file.</li>
+<li><strong>NVIDIA and AMD Instant Replay.</strong> The GPU drivers' own recorders keep a rolling buffer too; AMD's support article puts its maximum at the last 20 minutes.</li>
+<li><strong>Xbox Game Bar</strong> (built into Windows). Windows + Alt + G saves the last 30 seconds (the length is adjustable in Game Bar settings) and Windows + Alt + R starts or stops a recording.</li>
+<li><strong>Warcraft Recorder.</strong> A free, open source (GPL-2.0) recorder for Windows that watches the WoW combat log and records encounters by itself. Its README lists Forever as supported for raids and manual recording (checked ${WOW_CHECKED}); Forever's raids open on 9 December 2026, so until then use its manual mode. It does not run on macOS.</li>
+<li><strong>Mac.</strong> Forever runs on macOS as well as Windows. OBS runs there, and Shift-Command-5 opens the built-in screen recorder; whether it can include the game's sound depends on your macOS version, per Apple's page.</li>
+</ul>
+<p>Whatever records it, keep the file: an MP4 or MOV goes straight into
+OpenShorts. If you want your face in the clip, put the webcam in a corner of the
+OBS scene; that is the layout OpenShorts turns into INSET.</p>`,
+  },
+  {
+    q: 'How do I turn a WoW Twitch stream into TikToks or Shorts?',
+    a: 'Paste the twitch.tv/videos/ link of the past broadcast into OpenShorts, or a Twitch clip of 45 seconds or more. It reads what you and your raid said across the whole stream, picks the passages that stand alone, and cuts them into 15 to 60 second vertical clips with captions, and a corner facecam kept below the game.',
+    detail: `${ol(wowSteps.map(([n, t]) => `<strong>${esc(n)}.</strong> ${esc(t)}`))}
+<p>A channel page is the live channel, not a recording; the VOD is under Videos
+on the channel. A raid night of three or four hours is analysed the same way as
+a short stream, because moment picking reads the transcript, but one job returns
+its best handful of moments, so clip a long night in parts. ${TWITCH_VIEWER_CLIPS}
+The <a href="/platforms/twitch">Twitch clip maker</a> page covers long VODs and
+chat overlays.</p>`,
+  },
+  {
+    q: 'Can OpenShorts clip my WoW streams automatically?',
+    a: TWITCH_AUTOPILOT_ANSWER,
+    detail: TWITCH_AUTOPILOT_DETAIL,
+  },
+  {
+    q: 'How do I make a raid boss kill or wipe vertical without losing the UI?',
+    a: 'A whole WoW screen does not fit a 9:16 frame and stay readable. With a facecam in a corner, it renders as INSET: the full width of the game on top, your face enlarged below. Without one, WIDE keeps roughly three quarters of the width, slid toward the motion, so raid frames at the edges can fall outside.',
+    detail: `<p>WIDE zooms about 1.3 times so the fight fills the space between the hook
+and the captions, and it follows where things move: a still action bar or a
+minimap never pulls the crop. That suits the boss and the players around it,
+and it means interface parked at the far left and right edges is the first
+thing to go. Three things help:</p>
+<ul>
+<li><strong>Record a cleaner UI for shorts.</strong> Move what the viewer needs (boss timers, the raid frames if they tell the story) toward the middle, or hide the interface for a cinematic pull with the game's toggle-UI key binding.</li>
+<li><strong>Use the facecam.</strong> INSET keeps the full width of the game, so nothing at the edges is lost; it is just smaller.</li>
+<li><strong>Fix a scene by hand.</strong> The reframe editor lets you draw the crop yourself for one scene, or split it into two stacked regions, and the rest of the clip stays automatic.</li>
+</ul>
+${gameLayoutDiagram('The two layouts, drawn to scale on a 1080 x 1920 frame. With a facecam, INSET keeps every edge of the UI; without one, WIDE keeps the fight and can lose the far edges.')}`,
+  },
+  {
+    q: 'How do I clip a Hardcore death?',
+    a: 'Record with a replay buffer so the death is saved after it happens and upload the file, or paste the VOD and use "clip only part of it" around the death. A death is short and often silent, so the model watches the footage when nobody speaks. Forever\'s Hardcore ruleset is not live yet; Blizzard says it comes after launch.',
+    detail: `<p>Blizzard's launch post says the Hardcore ruleset becomes available
+sometime after launch, and Blizzard developers have said by winter (PC Gamer;
+warcraft.wiki.gg lists winter 2026/2027), checked ${WOW_CHECKED}. Until then
+the same workflow applies to Classic Hardcore characters. Two practical
+points: a source needs at least 45 seconds of material, so save a minute or two
+around the death rather than the last ten seconds; and a clip that should end on
+the death screen can be trimmed or extended in the clip editor.</p>`,
+  },
+  {
+    q: 'What WoW moments work as shorts?',
+    a: 'Moments a stranger understands in a few seconds: a first kill of a new boss, the wipe and the call that caused it, a close world PvP fight, a Hardcore death, a funny exchange on voice chat. A long trash pull or a quiet flight path does not. Commentary and voice chat give the AI the most to work with.',
+    detail: `<p>The default picker reads the transcript and ranks every stretch of it for
+how well it would play to someone who was not there, so a raid that talks
+(callouts, reactions, the argument after a wipe) produces more candidates than a
+silent one. Forever's three raids, Barrow Deeps, Hyjal Summit and Onyxia's Lair,
+open on 9 December 2026 (Blizzard), so first kills on your realm start
+then.</p>`,
+  },
+  {
+    q: 'How long should a WoW clip be for TikTok, Shorts or Reels?',
+    a: 'OpenShorts cuts 15 to 60 seconds by default, which fits most moments that stand alone, and you can raise the maximum to 180 seconds for a full boss kill that needs context. YouTube Shorts and Instagram Reels accept up to 3 minutes, and TikTok accepts longer uploads. Start on the action, not the pull countdown.',
+    detail: `<p>Set the range in the advanced options before the job: the minimum
+anywhere from 5 to 175 seconds and the maximum from 10 to 180. Trimming or
+extending a clip afterwards in the editor does not use minutes. YouTube's
+3-minute Shorts limit is from its help pages (checked 28 October 2026);
+Instagram raised Reels to 3 minutes in January 2025.</p>`,
+  },
+  {
+    q: 'Does it work without commentary?',
+    a: 'Yes. When the recording has no audio track, or its transcript comes back under 8 words in total or under 5 words a minute, OpenShorts switches by itself to a vision pass where Gemini watches the footage and picks the moments. Those clips have no captions, because there is no speech to caption. Layouts work the same.',
+    detail: `<p>Long silent footage is watched in stretches of up to 40 minutes, and the
+picks from every stretch are ranked together. A job watches up to eight
+stretches, a little over five hours; past that only the first five hours are
+clipped. On OpenShorts Cloud minutes are billed on source length, so the pull
+you care about is a cheaper input than the whole evening.</p>`,
+  },
+  {
+    q: 'Can I post and monetize WoW videos?',
+    a: `Blizzard's video policy (checked ${WOW_CHECKED}) limits use of its content to non-commercial purposes, with listed exceptions: partner programs where a video site pays you for views, and hosting on sites with paid tiers as long as viewers can also watch for free. Charging viewers or licensing a video to another company for a fee is not allowed.`,
+    detail: `<p>The <a href="${BLIZZARD_POLICY_URL}" rel="noopener">Blizzard Video
+Policy</a> also caps sponsor promotion at 10 seconds per video, marked
+"Sponsored By", asks that videos stay within a T rating, and says Blizzard can
+end your right to distribute a video at any time. The partner programs it names
+are YouTube's and several older video sites; it does not mention TikTok or
+Instagram by name. It is Blizzard's policy and it can change, so read the
+current version before you rely on it.</p>`,
+  },
+  {
+    q: 'Can I clip someone else\'s WoW stream?',
+    a: 'Only with their permission. The VOD belongs to whoever streamed it, and the platforms remove reuploads when the streamer reports them. Clipping your guild leader\'s stream as the guild\'s editor, or as part of a clipping programme the streamer runs, is fine with their yes. Taking a stranger\'s world-first kill and posting it as yours is not.',
+    detail: '',
+  },
+  {
+    q: 'How much does it cost to clip WoW Forever footage?',
+    a: `Self-hosted OpenShorts is free and open source under MIT, with no meter and no watermark. OpenShorts Cloud clips your first video free up to 60 minutes, then ${CLOUD.freeMinutes} minutes a month with a watermark; paid plans start at $${CLOUD.lowPrice}/month for ${STARTER.monthly.minutes} minutes of source video, and edits on the clips are not counted.`,
+    detail: pricingParagraph('raid'),
+  },
+]
+
+const wowForeverClips = () => ({
+  path: '/wow-forever-clips',
+  title: withBrand('WoW Forever Clips: Turn Raids and Streams Into TikToks'),
+  description:
+    `Record WoW Forever raids with OBS or Warcraft Recorder, then turn kills, wipes and Twitch VODs into TikToks. From $${CLOUD.lowPrice}/month, or self-host free.`,
+  h1: 'WoW Forever clips: turn raids and streams into TikToks, Shorts and Reels',
+  lede: `How to record World of Warcraft: Forever, and how to turn the recording or your Twitch VOD into 15 to 60 second vertical clips for TikTok, YouTube Shorts and Instagram Reels with OpenShorts, facecam kept. Your first video is free up to 60 minutes (watermarked, no card); no watermark from $${CLOUD.lowPrice}/month, or self-host it free under MIT.`,
+  breadcrumb: [{ name: 'Use cases', path: '/use-cases' }, { name: 'WoW Forever clips' }],
+  published: '2026-11-04',
+  updated: TWITCH_AUTOPILOT_UPDATED,
+  pasteLink: { placeholder: 'https://www.twitch.tv/videos/...', label: 'Twitch VOD link' },
+  related: ['/platforms/twitch', '/gta-6-clips', '/auto-reframe', '/platforms/kick'],
+  tldr: [
+    `World of Warcraft: Forever is Blizzard's new version of the original game, announced at BlizzCon 2026 and live from 4 November 2026 (5 November in Europe, Taiwan, Korea and Australia/New Zealand). It is included with a World of Warcraft subscription or game time and runs on Windows and macOS. Its three raids open on 9 December.`,
+    'A WoW recording is a busy 16:9 screen: the fight in the middle, raid frames and action bars at the edges, often a webcam in a corner. Below: how to record it, and how OpenShorts makes it vertical without losing the fight.',
+  ],
+  body: `
+${ytEmbed('n2Wg46fwmb0', 'Launch Overview | World of Warcraft: Forever', 'Launch Overview of World of Warcraft: Forever, from the official <a href="https://www.youtube.com/@Warcraft" rel="noopener">World of Warcraft</a> YouTube channel. A WoW screen this busy is what a vertical clip has to fit.')}
+
+${qaSections(wowQa)}
+
+<h2>What it does not do</h2>
+<ul>
+<li><strong>It does not record the game.</strong> Use OBS, your GPU's replay tool, Game Bar or Warcraft Recorder, then bring the file or the VOD.</li>
+<li><strong>It does not clip live.</strong> It works from the VOD once the stream has ended, pasted by you or picked up by Autopilot.</li>
+<li><strong>It does not read the combat log or know WoW.</strong> It picks moments from what is said or, with no speech, from what is shown.</li>
+<li><strong>It does not keep every edge of the UI</strong> in a WIDE clip; see the raid UI answer above.</li>
+<li><strong>It does not caption silent footage.</strong> No speech means no captions.</li>
+<li><strong>Free clips carry a watermark.</strong> Upgrading removes it from clips already made.</li>
+</ul>
+
+${sources([
+  `Launch times, raids (9 December 2026) and Hardcore after launch: Blizzard News, <a href="${WOW_LAUNCH_URL}" rel="noopener">"World of Warcraft: Forever Goes Live Globally November 4!"</a>; included with a subscription or game time: Blizzard, <a href="${WOW_ANNOUNCE_URL}" rel="noopener">"Carve a New Path with World of Warcraft: Forever"</a> (12 September 2026). Both checked ${WOW_CHECKED}.`,
+  `Platforms (Windows, macOS) and Hardcore in winter 2026/2027: <a href="${WOW_WIKI_URL}" rel="noopener">warcraft.wiki.gg, Forever</a>; Hardcore by winter: <a href="${WOW_HARDCORE_URL}" rel="noopener">PC Gamer</a>; BlizzCon announcement: <a href="${WOW_SHACK_URL}" rel="noopener">Shacknews</a> (12 September 2026). Checked ${WOW_CHECKED}.`,
+  `Video policy: <a href="${BLIZZARD_POLICY_URL}" rel="noopener">Blizzard Video Policy</a>, checked ${WOW_CHECKED}.`,
+  `Recorders: <a href="${WOW_RECORDER_URL}" rel="noopener">Warcraft Recorder README</a> (supported flavours and OS, GPL-2.0); <a href="${OBS_REPLAY_URL}" rel="noopener">OBS forum guide to the replay buffer</a>; <a href="${AMD_REPLAY_URL}" rel="noopener">AMD support article DH3-023</a> (Instant Replay); <a href="${GAME_BAR_URL}" rel="noopener">Microsoft: Xbox Game Bar shortcuts</a>; <a href="${MAC_RECORD_URL}" rel="noopener">Apple: How to record the screen on Mac</a>. All checked ${WOW_CHECKED}.`,
+  `Platform lengths: <a href="${YT_SHORTS_URL}" rel="noopener">YouTube Help: Upload YouTube Shorts</a>, checked 28 October 2026; Instagram Reels up to 3 minutes, reported by <a href="${REELS_URL}" rel="noopener">Social Media Today</a>.`,
+  'Silent-footage thresholds and stretches: <code>main.py</code> and <code>clip_selection.py</code>; inset detection: <code>camera_inset.py</code>; WIDE layout: <code>screencast_layout.py</code>.',
+  `OpenShorts plan minutes: <a href="/pricing">pricing</a>. Source: <a href="${SITE.repo}" rel="noopener">github.com/mutonby/openshorts</a>.`,
+])}
+${trademarkNote('World of Warcraft, Warcraft, Blizzard and Twitch', 'Blizzard Entertainment, Microsoft or Twitch')}
+`,
+  faq: qaFaq(wowQa),
+  extraNodes: [
+    {
+      '@type': 'HowTo',
+      '@id': `${SITE.url}/wow-forever-clips#howto`,
+      name: 'How to turn WoW Forever raids and streams into vertical clips',
+      description:
+        'Turn a World of Warcraft: Forever recording or Twitch VOD into 9:16 clips for TikTok, YouTube Shorts and Instagram Reels, keeping the facecam and the fight.',
+      totalTime: 'PT15M',
+      supply: [{ '@type': 'HowToSupply', name: 'A WoW Forever recording or Twitch VOD you have the rights to' }],
+      tool: [{ '@type': 'HowToTool', name: 'OpenShorts (self-hosted with Docker, or OpenShorts Cloud)' }],
+      step: wowSteps.map(([name, text]) => ({ '@type': 'HowToStep', name, text })),
     },
   ],
 })
@@ -2917,27 +3236,24 @@ const RELATED = {
   '/alternatives': ['/free-ai-clipping-tools-compared', '/alternatives/opus-clip', '/opus-clip-pricing', '/alternatives/klap'],
   '/alternatives/opus-clip': ['/opus-clip-pricing', '/opus-ai', '/alternatives'],
   '/alternatives/klap': ['/alternatives', '/free-ai-clipping-tools-compared', '/alternatives/opus-clip', '/alternatives/2short'],
-  '/alternatives/vizard': ['/vizard-ai', '/vizard-ai-video-to-text', '/alternatives'],
-  '/alternatives/submagic': ['/submagic-reviews', '/alternatives', '/alternatives/opus-clip'],
+  '/alternatives/vizard': ['/vizard-ai', '/alternatives', '/opusclip-vs-vizard'],
+  '/alternatives/submagic': ['/alternatives', '/alternatives/opus-clip', '/free-ai-clipping-tools-compared'],
   '/alternatives/vidyo-ai': ['/alternatives', '/alternatives/opus-clip', '/alternatives/sendshort'],
   '/alternatives/2short': ['/alternatives', '/youtube-to-shorts-converter', '/alternatives/klap'],
   '/alternatives/sendshort': ['/alternatives', '/alternatives/submagic', '/alternatives/vidyo-ai'],
   '/opus-clip-pricing': ['/opus-ai', '/alternatives/opus-clip', '/alternatives'],
   '/opus-ai': ['/opus-clip-pricing', '/alternatives/opus-clip', '/alternatives'],
-  '/vizard-ai': ['/alternatives/vizard', '/vizard-ai-video-to-text', '/alternatives'],
-  '/vizard-ai-video-to-text': ['/vizard-ai', '/youtube-transcript-generator', '/alternatives/vizard'],
-  '/submagic-reviews': ['/alternatives/submagic', '/alternatives', '/opus-clip-pricing'],
+  '/vizard-ai': ['/alternatives/vizard', '/youtube-transcript-generator', '/alternatives'],
   '/alternativas': ['/alternatives', '/alternatives/opus-clip', '/opus-clip-pricing'],
-  '/free-ai-clip-generator': ['/free-ai-clipping-tools-compared', '/self-hosted-ai-clip-maker', '/open-source-video-clipper', '/alternatives/opus-clip', '/tools'],
-  '/open-source-video-clipper': ['/self-hosted-ai-clip-maker', '/how-openshorts-works', '/open-source-ai-video-generator', '/free-ai-clip-generator'],
-  '/open-source-ai-video-generator': ['/platforms/instagram-reels', '/open-source-video-clipper', '/how-openshorts-works', '/free-ai-clip-generator'],
+  '/free-ai-clip-generator': ['/free-ai-clipping-tools-compared', '/self-hosted-ai-clip-maker', '/alternatives/opus-clip', '/tools'],
+  '/open-source-ai-video-generator': ['/platforms/instagram-reels', '/self-hosted-ai-clip-maker', '/how-openshorts-works', '/free-ai-clip-generator'],
   '/how-openshorts-works': ['/auto-reframe', '/podcast-to-shorts', '/gta-5-clips', '/youtube-to-shorts-converter'],
-  '/gta-5-clips': ['/platforms/twitch', '/platforms/kick', '/podcast-to-shorts', '/how-openshorts-works', '/auto-clip'],
-  '/podcast-to-shorts': ['/youtube-to-shorts-converter', '/use-cases/sermons', '/how-openshorts-works', '/platforms/youtube', '/auto-clip'],
+  '/gta-5-clips': ['/gta-6-clips', '/platforms/twitch', '/platforms/kick', '/podcast-to-shorts', '/how-openshorts-works'],
+  '/podcast-to-shorts': ['/youtube-to-shorts-converter', '/use-cases/sermons', '/how-openshorts-works', '/platforms/youtube'],
   '/youtube-to-shorts-converter': ['/how-to/clip-a-youtube-video', '/platforms/youtube-shorts', '/podcast-to-shorts', '/how-openshorts-works', '/video-aspect-ratio-converter'],
   '/mcp': ['/automate-shorts-api', '/n8n-youtube-shorts-automation', '/youtube-automation'],
-  '/automate-shorts-api': ['/mcp', '/n8n-youtube-shorts-automation', '/auto-clip'],
-  '/n8n-youtube-shorts-automation': ['/automate-shorts-api', '/auto-clip', '/mcp'],
+  '/automate-shorts-api': ['/mcp', '/n8n-youtube-shorts-automation', '/youtube-automation'],
+  '/n8n-youtube-shorts-automation': ['/automate-shorts-api', '/youtube-automation', '/mcp'],
   '/alternatives/choppity': ['/alternatives', '/podcast-to-shorts', '/platforms/youtube', '/alternatives/opus-clip'],
   '/alternatives/getmunch': ['/alternatives', '/platforms', '/alternatives/sendshort', '/alternatives/vidyo-ai'],
 }
@@ -2958,14 +3274,13 @@ export function buildPages() {
     opusClipPricing(),
     opusAi(),
     vizardAi(),
-    videoToText(),
-    submagicReview(),
     alternativasIndex(),
     freeClipGenerator(),
-    openSourceClipper(),
     openSourceVideoGenerator(),
     howItWorks(),
     gtaClips(),
+    gta6Clips(),
+    wowForeverClips(),
     podcastToShorts(),
     youtubeConverter(),
     mcpAgentsPage(),
@@ -2981,7 +3296,7 @@ export function buildPages() {
   // The tool and autopilot modules name their own neighbours. The topic hubs
   // (/platforms, /use-cases, /how-to) come last: they list only pages that
   // are actually built, so they are built from everything else.
-  const rest = [...pages, ...guidePages(), ...autopilotPages(), ...toolPages(), ...clipToolPages(), ...productPages()]
+  const rest = [...pages, ...guidePages(), ...autopilotPages(), ...toolPages(), ...clipToolPages(), ...productPages(), ...blogPages()]
   return [...rest, ...hubPages(rest)]
 }
 
@@ -2993,30 +3308,28 @@ export function relatedFor(page, all) {
     '/tools/ai-thumbnail-maker': 'Thumbnails, 10 titles and a chaptered description from your video.',
     '/ai-ugc-video-generator': 'A product URL in, a 20-25 s ad with a lip-synced AI actor out.',
     '/tools/tiktok-transcript-generator': 'Paste a TikTok link, get its captions as text, TXT or SRT.',
-    '/vizard-ai': 'A review: what it does, pricing, the free plan, pros and cons.',
+    '/vizard-ai': 'A review: what it does, pricing, the free plan, video to text.',
     '/alternatives/vidyo-ai': 'Vidyo.ai became Quso: what changed and what it costs.',
     '/alternatives/2short': 'Cheapest per hour, unwatermarked free plan, links only.',
     '/alternatives/sendshort': 'A short-video suite; long-video clipping from $29/month.',
     '/opus-clip-pricing': 'Free, Starter $15 and Pro $29 explained, and what a credit is.',
     '/opus-ai': 'What Opus AI (OpusClip) is, whether it is free, what it costs.',
-    '/vizard-ai-video-to-text': 'Transcript, subtitles or clips: which one you are asking for.',
-    '/submagic-reviews': 'Pricing, the captions, Magic Clips and the per-video cap.',
     '/alternativas': 'Todas las comparativas, en español, ordenadas por pregunta.',
     '/alternatives/opus-clip': 'The free routes without the watermark trap, and where each wins.',
-    '/alternatives/klap': 'Klap reviewed: one free video, per-clip billing, the alternative.',
+    '/alternatives/klap': 'The free Klap alternative: a free plan you keep, not one free video.',
     '/alternatives/vizard': 'When to leave Vizard, when to stay, and how to move.',
-    '/alternatives/submagic': 'Captions-first, now with Magic Clips, metered per video.',
+    '/alternatives/submagic': 'Submagic reviewed: captions-first, Magic Clips, no free plan.',
     '/free-ai-clip-generator': 'What free means, and where no watermark is actually true.',
-    '/open-source-video-clipper': 'Self-hosting with Docker, and the MIT licence carve-out.',
     '/open-source-ai-video-generator': 'Text-to-video or clips from your footage: which you want.',
     '/how-openshorts-works': 'The full pipeline, stage by stage.',
     '/gta-5-clips': 'Stream VODs, webcam inset kept, no per-minute meter.',
+    '/gta-6-clips': 'Console captures and stream VODs, facecam kept, silent footage handled.',
+    '/wow-forever-clips': 'Record raids, then turn kills, wipes and Twitch VODs into vertical clips.',
     '/podcast-to-shorts': 'Podcast clips with both speakers kept in frame.',
     '/youtube-to-shorts-converter': 'Paste a link, get 9:16 clips with subtitles.',
     '/mcp': 'Drive the whole pipeline from Claude, ChatGPT or n8n.',
     '/automate-shorts-api': 'One POST in, one signed webhook out, no polling.',
     '/n8n-youtube-shorts-automation': 'The importable workflow: channel in, approved shorts out.',
-    '/auto-clip': 'Every new upload on your channel clipped on its own, with the rules.',
     '/youtube-automation': 'Autopilot, n8n or the API: automate a real channel, not a content farm.',
     '/tools': 'Free transcript, metadata and 9:16 tools, no sign-up.',
     '/youtube-transcript-generator': 'Paste a link, get the transcript with timestamps, TXT or SRT.',

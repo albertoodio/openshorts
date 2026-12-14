@@ -9,8 +9,10 @@ FFMPEG_ENCODER env values:
 Only the codec/quality args live here; surrounding args (-movflags, -pix_fmt,
 audio codecs, filters) stay at each call site.
 """
+import contextlib
 import os
 import subprocess
+from fractions import Fraction
 import threading
 import time
 
@@ -30,24 +32,26 @@ _X264_ARGS = {
     INTERMEDIATE: ["-c:v", "libx264", "-preset", "fast", "-crf", "18"],
 }
 
-# NVENC -cq is not 1:1 with x264 CRF: benchmarked on the prod GPU (RTX 4000
-# Ada), cq ≈ crf + 7 lands in the same file-size ballpark, with vbr + AQ for
-# quality. Presets p1-p7: p5 ≈ "medium", p4 ≈ "fast". QUALITY ran p5 until
-# oct-2026, then p4, then p3: same hq tune and AQs, ~25% less engine time per
-# frame for files ~13% larger at an SSIM to the source within 0.001 of p4. On
-# a shared card the engine time matters more than the small gain.
+# NVENC -cq is not 1:1 with x264 CRF: cq ≈ crf + 6..7 lands in the same
+# file-size ballpark. Presets p1-p7: QUALITY ran p5, then p4, then p3 with
+# tune=hq + spatial/temporal AQ. Dropping tune=hq, AQ (whose CUDA lookahead
+# kernels contend with rendering kernels and stall NVENC), and implicit
+# quarter-res multipass in favor of p1 + multipass=disabled + cq=24 yields
+# ~1.7-1.9x higher multi-stream NVENC throughput with equal or higher SSIM
+# across 24/30/60fps sources and virtually identical file sizes.
 # -pix_fmt yuv420p is REQUIRED: with RGB input (the bgr24 rawvideo pipe from
 # OpenCV) nvenc otherwise emits H.264 in gbrp/GBR colorspace, which ffmpeg
 # reads fine but web players render as a magenta/green mess.
 _NVENC_ARGS = {
-    QUALITY: ["-c:v", "h264_nvenc", "-preset", "p3", "-tune", "hq",
-              "-rc", "vbr", "-cq", "25", "-b:v", "0",
-              "-spatial-aq", "1", "-temporal-aq", "1", "-pix_fmt", "yuv420p"],
-    QUALITY_FAST: ["-c:v", "h264_nvenc", "-preset", "p3", "-tune", "hq",
-                   "-rc", "vbr", "-cq", "25", "-b:v", "0", "-spatial-aq", "1",
+    QUALITY: ["-c:v", "h264_nvenc", "-preset", "p1", "-multipass", "disabled",
+              "-rc", "vbr", "-cq", "24", "-b:v", "0", "-pix_fmt", "yuv420p"],
+    QUALITY_FAST: ["-c:v", "h264_nvenc", "-preset", "p1",
+                   "-multipass", "disabled",
+                   "-rc", "vbr", "-cq", "24", "-b:v", "0",
                    "-pix_fmt", "yuv420p"],
-    DELIVERY: ["-c:v", "h264_nvenc", "-preset", "p3",
-               "-rc", "vbr", "-cq", "29", "-b:v", "0", "-spatial-aq", "1",
+    DELIVERY: ["-c:v", "h264_nvenc", "-preset", "p1",
+               "-multipass", "disabled",
+               "-rc", "vbr", "-cq", "28", "-b:v", "0",
                "-pix_fmt", "yuv420p"],
 }
 
@@ -151,14 +155,39 @@ def audio_encode_args():
 
 _probe_lock = threading.Lock()
 _nvenc_ok = None  # None = not probed yet
+_nvenc_reprobe_at = None  # set while a "no" only means "the card was full"
 _announced = False
+
+
+def _env_number(name, default, cast=float):
+    try:
+        value = cast(os.environ.get(name, "") or default)
+    except ValueError:
+        value = cast(default)
+    return value if value >= 0 else cast(default)
+
+
+# A probe that fails only because the card is momentarily full is retried,
+# and its "no" is never kept for the whole process. Measured in prod on
+# 18-nov-2026: 1 of 5 probes hit CUDA_ERROR_OUT_OF_MEMORY at a VRAM peak, and
+# because the first verdict was cached per job process, 6 of 14 running jobs
+# encoded every clip with libx264: the host went to 100% CPU and full swap,
+# and the OOM killer took the API down.
+NVENC_PROBE_ATTEMPTS = _env_number("NVENC_PROBE_ATTEMPTS", 3, int) or 1
+NVENC_PROBE_BACKOFF = _env_number("NVENC_PROBE_BACKOFF", 2.0)
+NVENC_REPROBE_SECONDS = _env_number("NVENC_REPROBE_SECONDS", 60.0)
+_TRANSIENT_PROBE_ERRORS = ("OUT_OF_MEMORY", "out of memory")
 
 
 def _probe_nvenc():
     """One tiny lavfi encode to prove h264_nvenc works end-to-end.
 
     NVENC rejects frames smaller than ~145px, so the probe uses 256x256.
-    Any failure (no ffmpeg binary, no GPU, no driver libs) means False.
+    Returns True when it works and False when this host has no NVENC (no
+    ffmpeg binary, no GPU, no driver libs). Returns None when the card is
+    there but could not take one more context right now (CUDA out of memory,
+    or a probe too slow on a saturated host): that says nothing about the
+    encodes to come.
     Never waits for an encode slot (bin/ffmpeg): queued behind busy encodes it
     would hit the timeout and turn the whole job to libx264.
     """
@@ -170,29 +199,63 @@ def _probe_nvenc():
     env = {**os.environ, "NVENC_SLOTS": "0"}
     try:
         result = subprocess.run(
-            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
-            env=env,
+            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=30,
+            env=env, text=True, errors="replace",
         )
-        return result.returncode == 0
+    except subprocess.TimeoutExpired:
+        return None
     except Exception:
         return False
+    if result.returncode == 0:
+        return True
+    stderr = result.stderr or ""
+    if any(marker in stderr for marker in _TRANSIENT_PROBE_ERRORS):
+        return None
+    return False
+
+
+def _probe_nvenc_patiently():
+    """``_probe_nvenc`` again, with a growing pause, while the card is only
+    full. (verdict, transient): transient means every attempt found the card
+    full, so the False is for now and not for good."""
+    delay = NVENC_PROBE_BACKOFF
+    for attempt in range(NVENC_PROBE_ATTEMPTS):
+        verdict = _probe_nvenc()
+        if verdict is not None:
+            return verdict, False
+        if attempt + 1 < NVENC_PROBE_ATTEMPTS:
+            time.sleep(delay)
+            delay *= 2
+    print("⚠️ [Encoder] the GPU was full on every NVENC probe: libx264 for now, "
+          f"probing again in {NVENC_REPROBE_SECONDS:.0f}s", flush=True)
+    return False, True
 
 
 def nvenc_available():
-    """Probe h264_nvenc once and cache the verdict (thread-safe)."""
-    global _nvenc_ok
-    if _nvenc_ok is None:
+    """Probe h264_nvenc and cache the verdict (thread-safe).
+
+    A real verdict is kept for the process. A "no" that only means "the card
+    was full" lasts NVENC_REPROBE_SECONDS, then the next encode probes again.
+    """
+    global _nvenc_ok, _nvenc_reprobe_at
+    if _nvenc_ok is None or (_nvenc_reprobe_at is not None
+                             and time.monotonic() >= _nvenc_reprobe_at):
         with _probe_lock:
-            if _nvenc_ok is None:
-                _nvenc_ok = _probe_nvenc()
+            if _nvenc_ok is None or (_nvenc_reprobe_at is not None
+                                     and time.monotonic() >= _nvenc_reprobe_at):
+                verdict, transient = _probe_nvenc_patiently()
+                _nvenc_ok = verdict
+                _nvenc_reprobe_at = (time.monotonic() + NVENC_REPROBE_SECONDS
+                                     if transient else None)
     return _nvenc_ok
 
 
 def reset_encoder_cache():
     """Test hook: forget the cached probe result."""
-    global _nvenc_ok, _announced
+    global _nvenc_ok, _nvenc_reprobe_at, _announced
     with _probe_lock:
         _nvenc_ok = None
+        _nvenc_reprobe_at = None
         _announced = False
 
 
@@ -217,7 +280,23 @@ def video_encode_args(tier=QUALITY):
 
     if use_nvenc and tier == INTERMEDIATE:
         return _intermediate_nvenc_args()
-    return list((_NVENC_ARGS if use_nvenc else _X264_ARGS)[tier])
+    if use_nvenc:
+        return list(_NVENC_ARGS[tier])
+    return _x264_with_preset(_X264_ARGS[tier])
+
+
+# libx264 presets a deployment may pick with X264_PRESET (same CRF, less CPU
+# per frame for slightly larger files). Unset keeps each tier's own preset.
+_X264_PRESETS = ("ultrafast", "superfast", "veryfast", "faster", "fast",
+                 "medium", "slow")
+
+
+def _x264_with_preset(args):
+    args = list(args)
+    preset = os.environ.get("X264_PRESET", "").strip().lower()
+    if preset in _X264_PRESETS:
+        args[args.index("-preset") + 1] = preset
+    return args
 
 
 def _intermediate_nvenc_args():
@@ -234,6 +313,28 @@ def _intermediate_nvenc_args():
     cq = os.environ.get("CUT_NVENC_CQ", "19").strip() or "19"
     return ["-c:v", "h264_nvenc", "-preset", preset, "-rc", "vbr", "-cq", cq,
             "-b:v", "0", "-pix_fmt", "yuv420p"]
+
+
+def cut_gop():
+    """Keyframe spacing of the cut, in frames (``CUT_GOP``, 0 = the encoder's).
+
+    The layout checks read a few frames per scene from the cut by seeking, and
+    a seek decodes again from the keyframe before the frame asked. At the
+    encoders' default of 250 frames a 60 s 1080p cut's ~100 samples cost 155
+    CPU-s; one keyframe a second brings that to 55, for a file under 1% larger
+    on NVENC (benched 23-nov-2026). The cut is never delivered, so the spacing
+    of the clips that are stays the encoder's.
+    """
+    try:
+        n = int(os.environ.get("CUT_GOP", "30").strip() or 0)
+    except ValueError:
+        n = 30
+    return max(0, n)
+
+
+def cut_gop_args():
+    n = cut_gop()
+    return ["-g", str(n)] if n else []
 
 
 def finished_before_crash(result, outputs):
@@ -343,6 +444,79 @@ def _gpu_cut_ok(input_video):
     return _gpu_cut_sources[input_video]
 
 
+_source_rates = {}
+
+
+def _source_rate(path):
+    """Average frame rate of the first video stream as a Fraction, or None."""
+    if path in _source_rates:
+        return _source_rates[path]
+    rate = None
+    try:
+        out = subprocess.check_output(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=avg_frame_rate", "-of", "csv=p=0", path],
+            stderr=subprocess.DEVNULL, timeout=60, text=True).strip()
+        num, _, den = out.partition("/")
+        value = Fraction(int(num), int(den or 1))
+        rate = value if value > 0 else None
+    except Exception:
+        rate = None
+    _source_rates[path] = rate
+    return rate
+
+
+def cut_rate_filter(input_video):
+    """``["-vf", "fps=N/D"]`` when the job caps its frame rate and the source
+    is well above the cap, else ``[]``.
+
+    The cut is the file every later pass reads (tracking, scene detection, the
+    reframe render, captions, hook, watermark), so a 60 fps source cut at 30
+    halves the decode and encode of all of them. CUT_MAX_FPS is set per job by
+    the API (the free plan, FREE_MAX_FPS). The rate is the source's divided by
+    a whole number (60 -> 30, 59.94 -> 29.97, 50 -> 25, 120 -> 30), so every
+    kept frame is evenly spaced and motion stays smooth. A source under 1.5x
+    the cap (a 40 fps one) is left alone: halving it would cost more
+    smoothness than it saves.
+    """
+    try:
+        cap = float(os.environ.get("CUT_MAX_FPS", "0") or 0)
+    except ValueError:
+        cap = 0
+    if cap <= 0:
+        return []
+    rate = _source_rate(input_video)
+    if rate is None or rate < Fraction(cap) * Fraction(3, 2):
+        return []
+    n = 2
+    while rate / n > Fraction(cap) * Fraction(1001, 1000):
+        n += 1
+    target = (rate / n).limit_denominator(1001)
+    return ["-vf", f"fps={target.numerator}/{target.denominator}"]
+
+
+def extract_audio_clip(input_video, audio_out_path, start, end):
+    """Extract and loudness-normalise only the audio of [start, end] into an
+    AAC file (.m4a). Zero video decode, runs in ~0.1-0.4s in parallel with GPU
+    video analysis so fused osrender can mux audio directly without cut_clip.
+    Returns audio_out_path if the clip has an audio track, else None."""
+    cmd = [
+        "ffmpeg", "-y", "-loglevel", "error",
+        "-ss", str(start), "-to", str(end),
+        "-i", input_video,
+        "-vn", *audio_encode_args(),
+        audio_out_path,
+    ]
+    res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                         text=True, errors="replace", timeout=300)
+    if res.returncode == 0 and os.path.isfile(audio_out_path) and os.path.getsize(audio_out_path) >= 256:
+        return audio_out_path
+    with contextlib.suppress(OSError):
+        if os.path.exists(audio_out_path):
+            os.remove(audio_out_path)
+    return None
+
+
 def cut_clip(input_video, clip_temp_path, start, end, clip_number):
     """Cut [start, end] out of the source into ``clip_temp_path``.
 
@@ -362,12 +536,15 @@ def cut_clip(input_video, clip_temp_path, start, end, clip_number):
     session cannot allocate on a GPU that other jobs are filling.
     """
     encode_args = video_encode_args(INTERMEDIATE)
+    rate = cut_rate_filter(input_video)
     command = [
         'ffmpeg', '-y',
         '-ss', str(start),
         '-to', str(end),
         '-i', input_video,
+        *rate,
         *encode_args,
+        *cut_gop_args(),
         *audio_encode_args(),
         clip_temp_path
     ]
@@ -381,7 +558,8 @@ def cut_clip(input_video, clip_temp_path, start, end, clip_number):
             del gpu_args[i:i + 2]
         gpu_command = ['ffmpeg', '-y', '-hwaccel', 'cuda', '-hwaccel_output_format', 'cuda',
                        '-ss', str(start), '-to', str(end), '-i', input_video,
-                       *gpu_args, *audio_encode_args(), clip_temp_path]
+                       *rate, *gpu_args, *cut_gop_args(), *audio_encode_args(),
+                       clip_temp_path]
 
     def _run_one(cmd):
         result = subprocess.run(cmd, stdout=subprocess.DEVNULL,

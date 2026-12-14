@@ -269,6 +269,10 @@ Rules:
   work with prior context score low.
 - Prefer windows with strong hooks, conflict, surprise, outrage, emotion,
   novelty, big numbers, or a clear payoff.
+- A window may carry `viewers_clipped` / `viewer_clip_views`: the stream's own
+  live viewers clipped that stretch themselves. That is strong evidence the
+  moment lands even when the transcript looks thin (a chase, a crash, a scream),
+  so weigh it up; the window still has to make sense to a cold viewer.
 
 TRANSCRIPT_LANGUAGE: {language}
 VIDEO_DURATION_SECONDS: {video_duration}
@@ -300,6 +304,9 @@ CLIP RULES:
 - THE 2-SECOND RULE: the clip MUST open on its strongest moment. If the first
   2 seconds would not stop a cold viewer from scrolling, move the start or skip the clip.
 - Start slightly before the hook and end slightly after the payoff when possible.
+- When a window has `viewer_moments` ([start, end] stretches the stream's
+  viewers clipped), the best clip of that window should cover the strongest
+  of them, opening a few seconds before it so the moment has its setup.
 - Do not cut in the middle of a word or phrase.
 - No generic intros/outros unless they are the hook.
 - STANDS ALONE: the clip must make sense to someone who has seen nothing else.
@@ -512,17 +519,23 @@ def _calculate_cost_analysis(response, model_name: str) -> Optional[dict]:
     output_tokens = usage.candidates_token_count or 0
     # Thinking tokens bill at the output rate even though they are invisible.
     thinking_tokens = getattr(usage, "thoughts_token_count", 0) or 0
+    # Implicit-cache hits, reported for comparison only: priced as above.
+    cached_tokens = getattr(usage, "cached_content_token_count", 0) or 0
+    if not isinstance(cached_tokens, int):
+        cached_tokens = 0
     input_cost = (prompt_tokens / 1_000_000) * input_price_per_million
     output_cost = ((output_tokens + thinking_tokens) / 1_000_000) * output_price_per_million
     total_cost = input_cost + output_cost
     return {
         "input_tokens": prompt_tokens,
+        "cached_tokens": cached_tokens,
         "output_tokens": output_tokens,
         "thinking_tokens": thinking_tokens,
         "input_cost": input_cost,
         "output_cost": output_cost,
         "total_cost": total_cost,
         "model": model_name,
+        "provider": "gemini",
         "price_estimated": price_estimated,
     }
 

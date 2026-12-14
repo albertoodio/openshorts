@@ -4,11 +4,12 @@ If SMTP isn't configured (local dev), messages are printed to the server log so
 the magic-link flow and alerts still work without a real mailbox.
 """
 import asyncio
+import html as _html
 import smtplib
 import ssl
 from email.message import EmailMessage
 
-from .config import settings
+from .config import settings, PLAN_MINUTES
 
 
 def _send_sync(to: str, subject: str, html: str, headers: dict | None = None):
@@ -90,19 +91,41 @@ GITHUB_REPO_URL = "https://github.com/mutonby/openshorts"
 async def send_clips_ready_email(email: str, job_title: str, clip_count: int,
                                  dashboard_url: str):
     """Job-completion notice: lets the user close the tab during processing."""
-    title = (job_title or "Your video").strip()
+    # The title comes from the video (and its model-written metadata): text,
+    # never markup.
+    plain = " ".join((job_title or "Your video").split())[:200] or "Your video"
+    title = _html.escape(plain)
     html = f"""
       <div style="font-family:system-ui,sans-serif;max-width:480px;margin:0 auto">
         <h2>Your clips are ready 🎬</h2>
         <p><strong>{title}</strong> produced {clip_count} viral-ready
-           clip{'s' if clip_count != 1 else ''}. They're waiting in your dashboard.</p>
+           clip{'s' if clip_count != 1 else ''}. They're waiting in the History tab
+           of your dashboard: sign in with this email address to see them.</p>
         <p><a href="{dashboard_url}" style="display:inline-block;background:#111;color:#fff;
            padding:12px 20px;border-radius:8px;text-decoration:none">View my clips</a></p>
         <p style="color:#666;font-size:13px">Enjoying OpenShorts? A
            <a href="{GITHUB_REPO_URL}" style="color:#666">star on GitHub</a> helps a lot ⭐</p>
       </div>
     """
-    await send_email(email, f"Your clips are ready — {title}", html)
+    await send_email(email, f"Your clips are ready — {plain}", html)
+
+
+async def send_queue_expired_email(email: str, dashboard_url: str):
+    """Job notice: a free video waited out a jammed queue and was not clipped."""
+    html = f"""
+      <div style="font-family:system-ui,sans-serif;max-width:480px;margin:0 auto">
+        <h2>We could not get to your video in time</h2>
+        <p>The free queue was far busier than usual and your video waited too
+           long, so we stopped it instead of keeping you waiting. Sorry about
+           that. <strong>No minutes were used.</strong></p>
+        <p>Send it again whenever you like: while the queue is busy, the
+           newest free videos go first.</p>
+        <p><a href="{dashboard_url}" style="display:inline-block;background:#111;color:#fff;
+           padding:12px 20px;border-radius:8px;text-decoration:none">Send it again</a></p>
+        <p style="color:#666;font-size:13px">Paid plans skip the free queue.</p>
+      </div>
+    """
+    await send_email(email, "Your video was not clipped: send it again", html)
 
 
 async def send_autopilot_clips_email(email: str, video_title: str, clip_count: int,
@@ -135,40 +158,39 @@ async def send_autopilot_clips_email(email: str, video_title: str, clip_count: i
     await send_email(email, f"Autopilot: {clip_count} new short{plural} from your video", html)
 
 
-async def send_clips_expiring_email(email: str, clip_count: int):
-    """Free clips enter their last day before deletion — honest loss aversion.
+async def send_clips_expiring_email(email: str, clip_count: int, user_id=None) -> bool:
+    """Helpful reminder that free clips are approaching their 7-day expiry.
 
-    The deadline is real (FREE_CLIP_RETENTION_DAYS); this simply makes it
-    visible instead of deleting silently. Doubles as re-engagement for users
-    who clipped once and went quiet.
+    Sent through ``send_commercial_email`` so it always respects opt-outs and
+    carries the RFC 8058 ``List-Unsubscribe`` header and one-click footer.
     """
-    # The app has no /dashboard route and never has: it is a single-page app
-    # routed entirely through the hash, and #app is what opens it (see
-    # dashboard/src/main.jsx). /dashboard used to land on the SPA fallback, so
-    # the button quietly showed the marketing page; now that unknown paths
-    # return a real 404 it fails visibly.
     dash = f"{settings.frontend_url}/#app"
     pricing = f"{settings.frontend_url}/#/pricing?src=email_expiring"
     n = clip_count
     clips = f"{n} clip" + ("s" if n != 1 else "")
+    verb = "are" if n != 1 else "is"
+    starter_mins = PLAN_MINUTES["starter"]
+    subject = f"Your {clips} {verb} ready to save before they expire"
     html = f"""
       <div style="font-family:system-ui,sans-serif;max-width:480px;margin:0 auto">
-        <h2>Your {clips} will be deleted tomorrow ⏳</h2>
-        <p>Free clips are stored for 7 days, and {('these' if n != 1 else 'this one')}
-           {'are' if n != 1 else 'is'} about to expire. Two ways to keep them:</p>
+        <h2>Your {clips} {verb} ready to save before they expire</h2>
+        <p>Quick heads-up: free clips stay in your library for 7 days, so
+           {('these' if n != 1 else 'this one')} will cycle out tomorrow.
+           Two easy ways to keep them:</p>
         <ul style="line-height:1.9;padding-left:20px">
-          <li><strong>Download them now</strong> from your dashboard, or</li>
-          <li><a href="{pricing}"><strong>Upgrade to Starter ($12/mo)</strong></a> &mdash; clips stored forever,
-              no watermark, and 100 minutes every month.</li>
+          <li><strong>Download them</strong> anytime from your dashboard, or</li>
+          <li><a href="{pricing}"><strong>Upgrade to Starter ($12/mo)</strong></a> &mdash;
+              keep your library forever, no watermark, and {starter_mins} minutes every month
+              (with unused minutes rolling over up to 2&times;).</li>
         </ul>
         <p><a href="{dash}" style="display:inline-block;background:#111;color:#fff;
-           padding:12px 20px;border-radius:8px;text-decoration:none">Save my clips</a></p>
-        <p style="color:#666;font-size:13px">After tomorrow they're gone for good
-           &mdash; we can't recover deleted clips.</p>
+           padding:12px 20px;border-radius:8px;text-decoration:none">Open my clips</a></p>
       </div>
     """
-    print(f"⏳ Clips-expiring email → {email} ({clips})")
-    await send_email(email, f"Your {clips} will be deleted tomorrow", html)
+    sent = await send_commercial_email(user_id, email, subject, html)
+    if sent:
+        print(f"⏳ Clips-expiring email → {email} ({clips})")
+    return sent
 
 
 async def send_out_of_minutes_email(email: str, upgrade_url: str, user_id=None):
@@ -178,6 +200,7 @@ async def send_out_of_minutes_email(email: str, upgrade_url: str, user_id=None):
     (watermark, clips deleted after 7 days) and one concrete plan, not a
     generic pricing link.
     """
+    starter_mins = PLAN_MINUTES["starter"]
     html = f"""
       <div style="font-family:system-ui,sans-serif;max-width:480px;margin:0 auto">
         <h2>Your video is still waiting 🎬</h2>
@@ -185,9 +208,9 @@ async def send_out_of_minutes_email(email: str, upgrade_url: str, user_id=None):
            clips are working for you. Here's what <strong>Starter ($12/mo)</strong>
            changes today:</p>
         <ul style="line-height:1.9;padding-left:20px">
-          <li><strong>100 minutes</strong> every month (5&times; your free quota)</li>
+          <li><strong>{starter_mins} minutes</strong> every month (unused minutes roll over up to 2&times;)</li>
           <li><strong>No watermark</strong> on your clips</li>
-          <li>Clips stored <strong>forever</strong> &mdash; free clips are deleted after 7 days</li>
+          <li>Clips stored <strong>forever</strong> &mdash; free clips are stored for 7 days</li>
         </ul>
         <p><a href="{upgrade_url}" style="display:inline-block;background:#111;color:#fff;
            padding:12px 20px;border-radius:8px;text-decoration:none">Upgrade and finish your video</a></p>
@@ -293,13 +316,14 @@ async def send_winback_email(user_id, email: str, promo_code: str = "",
     else:
         offer = ""
         subject = "Keep your clips, lose the watermark"
+    starter_mins = PLAN_MINUTES["starter"]
     html = f"""
       <div style="font-family:system-ui,sans-serif;max-width:480px;margin:0 auto">
         <h2>Liked your clips?</h2>
-        <p>Free clips carry a watermark and are deleted after 7 days. Starter
-           ($12/mo) gives you 100 minutes a month, no watermark, and clips
-           stored forever. The clips you already made lose the mark the
-           moment you upgrade.</p>
+        <p>Free clips carry a watermark and are stored for 7 days. Starter
+           ($12/mo) gives you {starter_mins} minutes a month (unused minutes roll
+           over up to 2&times;), no watermark, and clips stored forever. The clips
+           you already made lose the mark the moment you upgrade.</p>
         {offer}
         {_cta(pricing, "See plans")}
         <p style="color:#666;font-size:13px">Cancel anytime.</p>
@@ -314,8 +338,10 @@ async def send_paid_idle_email(user_id, email: str, minutes: int, period_end,
     app = f"{settings.frontend_url}/#app"
     autopilot = f"{settings.frontend_url}/#app?tab=autopilot"
     until = f"{period_end:%B} {period_end.day}"
-    tail = (f"Your plan ends on {until}, so they are yours until then."
-            if ending else f"They reset on {until} and don't carry over.")
+    tail = (f"Your plan ends on {until}, so you still have until then to use them."
+            if ending else
+            f"While your plan stays active, unused monthly minutes roll over into your next cycle "
+            f"(up to 2&times; your monthly allowance) &mdash; and you can put them to work automatically.")
     html = f"""
       <div style="font-family:system-ui,sans-serif;max-width:480px;margin:0 auto">
         <h2>Your {minutes} minutes are waiting</h2>
@@ -323,10 +349,10 @@ async def send_paid_idle_email(user_id, email: str, minutes: int, period_end,
         <p>Paste a YouTube link (a podcast, a stream, a talk) and you get
            ready-to-post vertical clips, no watermark.</p>
         {_cta(app, "Clip a video")}
-        <p><strong>No time to do it by hand?</strong> Turn on Autopilot: pick
-           your channel once and every new video you publish is clipped for
-           you automatically.</p>
-        <p><a href="{autopilot}">Set up Autopilot</a></p>
+        <p><strong>Let your minutes work automatically:</strong> connect your
+           YouTube channel in Autopilot once, and every new video you publish
+           is turned into ready-to-post shorts for you.</p>
+        <p><a href="{autopilot}">Connect YouTube in Autopilot</a></p>
       </div>
     """
     return await send_commercial_email(user_id, email, f"Your {minutes} minutes are waiting", html)

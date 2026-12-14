@@ -1,5 +1,5 @@
-import React, { useState, useEffect, useCallback } from 'react';
-import { Loader2, CreditCard, LogOut, Plus } from 'lucide-react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { Loader2, CreditCard, LogOut, Plus, Sparkles, ArrowRight } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { apiJson } from '../lib/api';
 import { track } from '../lib/analytics';
@@ -10,8 +10,10 @@ import DeleteAccountCard from './DeleteAccountCard';
 import SocialAnalyticsCard from './SocialAnalyticsCard';
 import InvoicesCard from './InvoicesCard';
 import CancelPlanModal from './CancelPlanModal';
+import BrandKitCard from './BrandKitCard';
 
 const fmt1 = (n) => Math.round((n || 0) * 10) / 10;
+const getAmount = (e) => e?.amount ?? e?.unit_amount ?? 0;
 
 // Mirrors cloud/config.BILLING_ATTENTION_STATES: states where the customer has
 // to do something (fix a card, finish a payment) before minutes come back.
@@ -22,8 +24,18 @@ const fmtDay = (iso) => (iso ? new Date(iso).toLocaleDateString('en-US', { month
 
 // Account/billing page: plan, usage meter, top-ups, manage billing, logout.
 export default function AccountPage() {
-  const { me, refreshMe, logout, plan, minutes } = useAuth();
+  const { me, refreshMe, logout, plan, minutes, balance } = useAuth();
   const [busy, setBusy] = useState(false);
+  // `busy` disables the billing buttons only after a re-render; this ref stops
+  // a double click in the same tick (a restart or a top-up charges the card).
+  const inFlightRef = useRef(false);
+  const claim = () => {
+    if (inFlightRef.current) return false;
+    inFlightRef.current = true;
+    setBusy(true);
+    return true;
+  };
+  const release = () => { inFlightRef.current = false; setBusy(false); };
   const [topups, setTopups] = useState([]);
   const [activating, setActivating] = useState(false);
   const [cancelOpen, setCancelOpen] = useState(false);
@@ -84,27 +96,27 @@ export default function AccountPage() {
   }, []);
 
   const openPortal = useCallback(async () => {
-    setBusy(true);
+    if (!claim()) return;
     try {
       const { url } = await apiJson('/api/billing/portal', { method: 'POST' });
       window.location.href = url;
-    } catch (e) { setBusy(false); alert('Could not open billing portal.'); }
+    } catch (e) { release(); alert('Could not open billing portal.'); }
   }, []);
 
   // The portal no longer cancels, and its "renew" went with that, so undoing
   // a scheduled cancel happens here (cloud/cancellation.py).
   const resume = useCallback(async () => {
-    setBusy(true);
+    if (!claim()) return;
     try {
       await apiJson('/api/billing/resume', { method: 'POST' });
       track('SubscriptionResumed', { props: { plan } });
       await refreshMe();
     } catch (e) { alert(e?.detail || 'Could not resume your subscription.'); }
-    setBusy(false);
+    release();
   }, [plan, refreshMe]);
 
   const unpause = useCallback(async () => {
-    setBusy(true);
+    if (!claim()) return;
     try {
       const out = await apiJson('/api/billing/unpause', { method: 'POST' });
       track('SubscriptionUnpaused', { props: { plan, charged: !!out?.charged } });
@@ -112,11 +124,11 @@ export default function AccountPage() {
       if (out?.charged) await new Promise((r) => setTimeout(r, 2500));
       await refreshMe();
     } catch (e) { alert(e?.detail || 'Could not restart your plan.'); }
-    setBusy(false);
+    release();
   }, [plan, refreshMe]);
 
   const buyTopup = useCallback(async (price_id) => {
-    setBusy(true);
+    if (!claim()) return;
     const props = { kind: 'topup', source: 'account_topup' };
     track('CheckoutStarted', { props });
     try {
@@ -128,18 +140,20 @@ export default function AccountPage() {
       window.location.href = url;
     } catch (e) {
       track('CheckoutFailed', { props: { ...props, reason: String(e?.detail || e?.message || 'unknown').slice(0, 120) } });
-      setBusy(false);
+      release();
       alert(e?.detail || 'Could not start checkout.');
     }
   }, []);
-  useBackFromStripe(() => setBusy(false));
+  useBackFromStripe(release);
 
   if (!me) return <div className="flex justify-center py-16"><Loader2 className="animate-spin text-brass" /></div>;
 
-  const m = minutes || {};
+  const m = balance || minutes || {};
+  const rolloverMinutes = m.rollover_minutes || 0;
   const total = (m.plan_allowance || 0) + (m.topup_remaining || 0) + (m.plan_used || 0);
   const usedPct = total > 0 ? Math.min(100, ((m.plan_used || 0) / (m.plan_allowance || 1)) * 100) : 0;
   const low = total > 0 && (m.remaining || 0) <= total * 0.2;
+  const isMonthlyPaid = me.interval === 'month' && !!plan && plan !== 'free' && !me.cancel_at_period_end;
 
   return (
     <div className="max-w-2xl mx-auto space-y-6">
@@ -157,6 +171,24 @@ export default function AccountPage() {
       {activating && (
         <div className="card px-4 py-3 text-sm text-ink2 flex items-center gap-2 lowercase">
           <Loader2 size={16} className="animate-spin text-brass" /> Activating your plan…
+        </div>
+      )}
+
+      {isMonthlyPaid && (
+        <div className="card p-4 border-brass bg-brass/5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5 text-sm">
+            <Sparkles size={16} className="text-brass shrink-0 mt-0.5" />
+            <div>
+              <p className="text-ink font-medium">Switch to Annual &amp; Save up to 52% (3,600 min instantly)</p>
+              <p className="text-xs text-muted mt-0.5">Get a full year of minutes upfront, rollover unused minutes, and cut your monthly cost in half.</p>
+            </div>
+          </div>
+          <a
+            href="#/pricing"
+            className="btn-primary px-4 py-2 text-xs whitespace-nowrap shrink-0"
+          >
+            Switch to annual <ArrowRight size={14} />
+          </a>
         </div>
       )}
 
@@ -226,6 +258,12 @@ export default function AccountPage() {
           <div className="h-1.5 bg-paper3 rounded-full overflow-hidden">
             <div className={`h-full transition-all ${low ? 'bg-warn' : 'bg-brass'}`} style={{ width: `${usedPct}%` }} />
           </div>
+          {rolloverMinutes > 0 && (
+            <div className="flex justify-between text-sm pt-1">
+              <span className="text-muted lowercase">Rollover minutes</span>
+              <span className="text-ok font-medium">+{fmt1(rolloverMinutes)} min</span>
+            </div>
+          )}
           <div className="flex justify-between text-sm pt-1">
             <span className="text-muted lowercase">Top-up minutes</span>
             <span className="text-ink2">{fmt1(m.topup_remaining)} remaining</span>
@@ -268,19 +306,21 @@ export default function AccountPage() {
       {/* Only accounts that ever had a Stripe relationship can have invoices. */}
       {me.has_billing_account && <InvoicesCard />}
 
+      <BrandKitCard />
+
       <SocialAnalyticsCard />
 
       {topups.length > 0 && (
         <div className="card p-6">
           <h3 className="font-display lowercase text-lg text-ink mb-1 flex items-center gap-2"><Plus size={16} className="text-brass" /> Buy more minutes</h3>
-          <p className="text-muted text-sm mb-4 lowercase">Top-ups never expire while your plan is active.</p>
+          <p className="text-muted text-sm mb-4 lowercase">No watermark · Priority queue · Minutes never expire.</p>
           <div className="grid grid-cols-2 gap-3">
             {topups.map((t) => (
               <button key={t.price_id} onClick={() => buyTopup(t.price_id)} disabled={busy}
                 className="border border-rule hover:border-brass rounded-card p-4 text-left transition-colors disabled:opacity-50">
                 <div className="text-ink font-medium">+{t.minutes} min</div>
                 <div className="readout mt-1">
-                  {new Intl.NumberFormat('en-US', { style: 'currency', currency: (t.currency || 'usd').toUpperCase(), maximumFractionDigits: 0 }).format((t.amount || 0) / 100)}
+                  {new Intl.NumberFormat('en-US', { style: 'currency', currency: (t.currency || 'usd').toUpperCase(), maximumFractionDigits: 0 }).format(getAmount(t) / 100)}
                 </div>
               </button>
             ))}

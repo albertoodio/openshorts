@@ -149,11 +149,32 @@ def generate_srt_from_video(video_path, output_path, max_chars=20, max_duration=
     return generate_srt(transcript, 0, duration, output_path, max_chars, max_duration)
 
 
-def _collect_word_blocks(transcript, clip_start, clip_end, max_chars=20, max_duration=2.0):
+def caption_offset_seconds():
+    """A global caption sync nudge, in seconds, read from CAPTION_OFFSET_SECONDS.
+
+    Positive delays every caption, negative pulls them earlier. The cut itself
+    is frame-accurate (cut_clip re-encodes with an input seek), so a steady
+    lead/lag is ASR word-timing drift on a given source; this lets a self-host
+    dial it out without re-transcribing. Default 0 keeps today's behaviour, and
+    it applies at the one place every burned and exported caption is grouped
+    (``_collect_word_blocks``), so the download matches the burned-in text.
+    """
+    try:
+        return float(os.environ.get("CAPTION_OFFSET_SECONDS", "0") or 0)
+    except ValueError:
+        return 0.0
+
+
+def _collect_word_blocks(transcript, clip_start, clip_end, max_chars=20, max_duration=2.0,
+                         fits=None):
     """
     Flatten transcript words for a clip range and group them into short blocks
     suitable for vertical video. Returns a list of blocks; each block is a list
     of {'word', 'start', 'end'} dicts with times relative to the clip.
+
+    ``fits`` (see ``line_fitter``) is asked before a word joins a block: the
+    character budget is only a proxy for width, and a block that passes it can
+    still be wider than the frame.
 
     Continuation fragments are merged defensively here too, because transcripts
     from old jobs on disk store unmerged tokens (the leading space is still
@@ -164,6 +185,7 @@ def _collect_word_blocks(transcript, clip_start, clip_end, max_chars=20, max_dur
         flat_words.extend(segment.get('words', []))
     flat_words = merge_continuation_words(flat_words)
 
+    offset = caption_offset_seconds()
     words = []
     for word_info in flat_words:
         if word_info.get('end', 0) > clip_start and word_info.get('start', 0) < clip_end:
@@ -172,8 +194,8 @@ def _collect_word_blocks(transcript, clip_start, clip_end, max_chars=20, max_dur
                 continue
             words.append({
                 'word': cleaned_word,
-                'start': max(0, word_info['start'] - clip_start),
-                'end': max(0, word_info['end'] - clip_start),
+                'start': max(0, word_info['start'] - clip_start + offset),
+                'end': max(0, word_info['end'] - clip_start + offset),
             })
 
     blocks = []
@@ -189,7 +211,9 @@ def _collect_word_blocks(transcript, clip_start, clip_end, max_chars=20, max_dur
         current_text_len = sum(len(w['word']) + 1 for w in current_block)
         duration = word['end'] - block_start
 
-        if current_text_len + len(word['word']) > max_chars or duration > max_duration:
+        too_wide = fits is not None and not fits(
+            [w['word'] for w in current_block] + [word['word']])
+        if current_text_len + len(word['word']) > max_chars or duration > max_duration or too_wide:
             blocks.append(current_block)
             current_block = [word]
             block_start = word['start']
@@ -222,6 +246,39 @@ def generate_srt(transcript, clip_start, clip_end, output_path, max_chars=20, ma
     return True
 
 
+def _format_vtt_time(seconds):
+    seconds = max(0.0, seconds)
+    hours = int(seconds // 3600)
+    minutes = int((seconds % 3600) // 60)
+    secs = int(seconds % 60)
+    millis = int(round((seconds - int(seconds)) * 1000))
+    if millis >= 1000:  # rounding can tip .9996 to a full second
+        secs += 1
+        millis = 0
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}.{millis:03d}"
+
+
+def clip_subtitle_text(transcript, clip_start, clip_end, fmt="srt",
+                       max_chars=20, max_duration=2.0):
+    """Clip captions as an SRT or WebVTT string, grouped the same way the
+    burned captions are (so a downloaded file matches what is rendered) and
+    carrying the same CAPTION_OFFSET_SECONDS nudge. Returns "" (SRT) or a bare
+    "WEBVTT" header (VTT) when the clip has no words.
+    """
+    blocks = _collect_word_blocks(transcript, clip_start, clip_end, max_chars, max_duration)
+    is_vtt = (fmt or "srt").lower() == "vtt"
+    out = ["WEBVTT\n\n"] if is_vtt else []
+    for index, block in enumerate(blocks, 1):
+        text = " ".join(w['word'] for w in block).strip()
+        start, end = block[0]['start'], block[-1]['end']
+        if is_vtt:
+            out.append(f"{index}\n{_format_vtt_time(start)} --> "
+                       f"{_format_vtt_time(end)}\n{text}\n\n")
+        else:
+            out.append(format_srt_block(index, start, end, text))
+    return "".join(out)
+
+
 # Vertical margin for burned captions, in PlayResY=288 units (so ~15% of the
 # frame height). The old hardcoded 25 (8.7%) put captions underneath TikTok's
 # and Reels' own bottom UI — the caption/username block and the music ticker —
@@ -232,24 +289,26 @@ SAFE_MARGIN_V = 43
 
 # The caption look applied automatically to every generated clip. Chosen by
 # rendering four candidates on a real clip and comparing them (25-jul-2026):
-# white Anton uppercase with a yellow active word, heavy black outline, gentle
-# pop. Yellow because it is the one colour that almost never occurs in footage,
-# so the active word reads instantly on any background; the base text stays
-# fully opaque (dimming it tested worse over bright scenes). This is a starting
-# point, not a cage — the subtitle modal still overrides every field.
+# white Anton uppercase with a yellow active word, black outline, gentle pop.
+# Yellow because it is the one colour that almost never occurs in footage, so
+# the active word reads instantly on any background; the base text stays fully
+# opaque (dimming it tested worse over bright scenes). Size and outline came
+# down from 44 / 4 to 40 / 2 (17-nov-2026): at 44 a line held one or two words
+# and the outline ate the letter shapes. This is a starting point, not a cage:
+# the subtitle modal still overrides every field.
 AUTO_CAPTION_STYLE = {
     "style": "karaoke",
     "alignment": "bottom",
     "font_name": "Anton",
-    "font_size": 44,
+    "font_size": 40,
     "font_color": "#FFFFFF",
     "highlight_color": "#FFE500",
     "border_color": "#000000",
-    "border_width": 4,
+    "border_width": 2,
     "effect": "pop",
     "base_opacity": 1.0,
     "uppercase": True,
-    "max_chars": 16,
+    "max_chars": 18,
     "max_duration": 1.4,
 }
 
@@ -262,9 +321,9 @@ _PRESET_BASE = {"style": "karaoke", "font_color": "#FFFFFF", "bg_opacity": 0.0,
                 "base_opacity": 1.0, "reveal": False, "shadow": 0,
                 "max_duration": 1.4}
 CAPTION_PRESETS = {
-    "default": {**_PRESET_BASE, "font_name": "Anton", "font_size": 44,
-                "highlight_color": "#FFE500", "border_width": 4, "effect": "pop",
-                "uppercase": True, "max_chars": 16},
+    "default": {**_PRESET_BASE, "font_name": "Anton", "font_size": 40,
+                "highlight_color": "#FFE500", "border_width": 2, "effect": "pop",
+                "uppercase": True, "max_chars": 18},
     # Words appear as they are spoken, yellow active word, shadow.
     "hormozi": {**_PRESET_BASE, "font_name": "Montserrat ExtraBold", "font_size": 44,
                 "highlight_color": "#FFE500", "border_width": 4, "shadow": 2,
@@ -280,6 +339,14 @@ CAPTION_PRESETS = {
     "oneword": {**_PRESET_BASE, "font_name": "Anton", "font_size": 70,
                 "highlight_color": "#FFFFFF", "border_width": 5, "effect": "pop",
                 "uppercase": True, "max_chars": 1},
+    # Pro mode's captions (pro_mode.py): sentence case, no outline, soft
+    # shadow, the words not being said dimmed and the spoken one in the
+    # title's orange. Sized between "clean" and the default: the reference
+    # look is smaller still, and reads badly on a phone.
+    "cine": {**_PRESET_BASE, "font_name": "Montserrat ExtraBold", "font_size": 36,
+             "highlight_color": "#FF5A1F", "border_width": 0, "shadow": 2,
+             "effect": "none", "uppercase": False, "base_opacity": 0.8,
+             "max_chars": 14},
     # No outline, soft shadow, sentence case.
     "clean": {**_PRESET_BASE, "font_name": "Montserrat ExtraBold", "font_size": 34,
               "highlight_color": "#FFFFFF", "border_width": 0, "shadow": 2,
@@ -296,6 +363,86 @@ def line_budget(font_name, font_size):
     """max_chars that keeps one line inside the 9:16 frame at this size."""
     size = _clamp_number(font_size, 10, 200, 44)
     return max(6, round(_LINE_CHARS.get(font_name, 14) * 44 / size))
+
+
+# A caption block is ONE line, always. The character budget cannot promise
+# that: "MMMM WWWW" and "ill it is" count the same and are not the same width,
+# so libass wrapped the wide ones and the caption jumped to two lines in the
+# middle of a sentence. Blocks are now also checked against the real advance
+# width of the font, for the fonts shipped in fonts/ (the ones libass renders
+# with); any other font keeps the budget and libass's own wrapping.
+_FONT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts")
+_FONT_FILES = {"Anton": "Anton-Regular.ttf", "Impact": "Anton-Regular.ttf",
+               "Montserrat ExtraBold": "Montserrat-ExtraBold.ttf"}
+# PlayResX that libass derives for a 9:16 frame from PlayResY 288, minus the
+# style's MarginL + MarginR (10 each).
+_LINE_UNITS = 288 * 9 / 16 - 20
+_font_metrics = {}
+
+
+def _font_metric(font_name):
+    """(Pillow font at 1000 px, width of 1000 px in ASS font-size units, faux-bold
+    advance per glyph in the same units), or None when it cannot be measured."""
+    if font_name in _font_metrics:
+        return _font_metrics[font_name]
+    metric = None
+    filename = _FONT_FILES.get(font_name)
+    try:
+        if filename:
+            import struct
+            from PIL import ImageFont
+            path = os.path.join(_FONT_DIR, filename)
+            with open(path, "rb") as fh:
+                data = fh.read()
+            tables = {}
+            for i in range(struct.unpack(">H", data[4:6])[0]):
+                tag, _, offset, _ = struct.unpack(">4sIII", data[12 + 16 * i:28 + 16 * i])
+                tables[tag] = offset
+            units_per_em = struct.unpack(">H", data[tables[b"head"] + 18:tables[b"head"] + 20])[0]
+            os2 = tables[b"OS/2"]
+            weight = struct.unpack(">H", data[os2 + 4:os2 + 6])[0]
+            win_ascent, win_descent = struct.unpack(">HH", data[os2 + 74:os2 + 78])
+            # libass sizes a face so that usWinAscent + usWinDescent spans the
+            # ASS font size, so one em is this fraction of it.
+            em = units_per_em / float(win_ascent + win_descent)
+            # The style asks for bold; on a regular-weight face libass
+            # synthesises it, which widens every glyph by 1/64 em.
+            metric = (ImageFont.truetype(path, 1000), em, em / 64.0 if weight < 550 else 0.0)
+    except Exception:
+        metric = None
+    _font_metrics[font_name] = metric
+    return metric
+
+
+def line_width(font_name, final_fontsize, text):
+    """Width of ``text`` on one line in PlayRes units, or None if the font
+    is not one we can measure. ``final_fontsize`` is the ASS style size."""
+    metric = _font_metric(font_name)
+    if metric is None:
+        return None
+    font, em, bold = metric
+    return (font.getlength(text) / 1000.0 * em + len(text) * bold) * final_fontsize
+
+
+def line_fitter(font_name, final_fontsize, uppercase=False, grow=0.0, padding=0.0):
+    """fits(words) -> bool: do these words stay on one line of a 9:16 frame?
+
+    ``grow`` is how much the active word swells (0.08 for the pop effect: the
+    widest word is the worst case), ``padding`` what the outline or box adds
+    at both ends. None when the font cannot be measured."""
+    if _font_metric(font_name) is None:
+        return None
+    budget = _LINE_UNITS * 0.97 - 2 * padding
+
+    def fits(words):
+        if len(words) < 2:
+            return True     # a lone word cannot be split; generate_ass narrows it
+        shown = [w.upper() if uppercase else w for w in words]
+        widest = max(line_width(font_name, final_fontsize, w) for w in shown)
+        return line_width(font_name, final_fontsize, " ".join(shown)) + grow * widest <= budget
+
+    fits.budget = budget
+    return fits
 
 
 def _ass_time(seconds):
@@ -323,7 +470,10 @@ def _hex_to_ass_inline_color(hex_color, fallback="FFFFFF"):
 
 def _escape_ass_text(text):
     """Neutralize characters that would start ASS override blocks."""
-    return str(text).replace('\\', '/').replace('{', '(').replace('}', ')')
+    # Line breaks too: one inside a word would end the Dialogue line and let
+    # the rest be read as an event or a section of its own.
+    return (str(text).replace('\\', '/').replace('{', '(').replace('}', ')')
+            .replace('\r', ' ').replace('\n', ' '))
 
 
 def _dim_hex_color(hex_color, opacity, fallback="FFFFFF"):
@@ -372,10 +522,6 @@ def generate_ass(transcript, clip_start, clip_end, output_path,
     0 it is the soft "clean" look; a hard outline does not need it.
     max_chars=1 puts one word on screen at a time.
     """
-    blocks = _collect_word_blocks(transcript, clip_start, clip_end, max_chars, max_duration)
-    if not blocks:
-        return False
-
     # Match the SRT burn path: PlayResY 288 keeps font sizes consistent.
     final_fontsize = int(_clamp_number(fontsize, 10, 200, 16) * 0.85)
     if final_fontsize < 10:
@@ -421,6 +567,18 @@ def generate_ass(transcript, clip_start, clip_end, output_path,
     back_colour = hex_to_ass_color("#000000", 0.55 if shadow else 0.0)
     highlight_inline = _hex_to_ass_inline_color(highlight_color, fallback="FFD700")
 
+    # One line per block (see line_fitter). The widest thing drawn around the
+    # text is the active word's own border: glow and box thicken it.
+    edge = {"glow": max(3, int(outline_width) + 2), "box": max(4, int(outline_width) + 3),
+            "highlight": max(2, round(final_fontsize * 0.12))}.get(effect, int(outline_width))
+    fits = None if max_chars == 1 else line_fitter(
+        font_name, final_fontsize, uppercase=uppercase,
+        grow=0.08 if effect == "pop" else 0.0, padding=edge + shadow)
+    blocks = _collect_word_blocks(transcript, clip_start, clip_end, max_chars, max_duration,
+                                  fits=fits)
+    if not blocks:
+        return False
+
     # Inline override tags for the active word; {\r} after it resets to the
     # (dimmed) style so the rest of the block stays untouched.
     if effect == "glow":
@@ -462,7 +620,9 @@ def generate_ass(transcript, clip_start, clip_end, output_path,
         "[Script Info]\n"
         "ScriptType: v4.00+\n"
         "PlayResY: 288\n"
-        "WrapStyle: 0\n"
+        # Measured blocks never need wrapping, so it is switched off for them:
+        # a rounding difference must not bring the two-line jump back.
+        f"WrapStyle: {2 if fits else 0}\n"
         "ScaledBorderAndShadow: yes\n"
         "\n"
         "[V4+ Styles]\n"
@@ -481,6 +641,15 @@ def generate_ass(transcript, clip_start, clip_end, output_path,
 
     events = []
     for block in blocks:
+        # A single word wider than the frame (a URL, a German compound) cannot
+        # be split and no longer wraps: it is narrowed to fit instead.
+        squeeze = ""
+        if fits and len(block) == 1:
+            lone = _escape_ass_text(block[0]['word'])
+            wide = line_width(font_name, final_fontsize, lone.upper() if uppercase else lone)
+            if wide > fits.budget:
+                pct = max(40, int(100 * fits.budget / wide))
+                squeeze = f"{{\\c{highlight_inline}\\fscx{pct}\\fscy{pct}}}"
         for i, word in enumerate(block):
             # Event runs until the next word starts (no flicker in gaps);
             # the last word holds until the block ends.
@@ -495,7 +664,7 @@ def generate_ass(transcript, clip_start, clip_end, output_path,
                 if uppercase:
                     text = text.upper()
                 if j == i:
-                    parts.append(f"{active_prefix}{text}{{\\r}}")
+                    parts.append(f"{squeeze or active_prefix}{text}{{\\r}}")
                 elif reveal and j > i:
                     parts.append(f"{{\\alpha&HFF&}}{text}{{\\r}}")
                 else:
@@ -664,7 +833,7 @@ def _video_size(path):
 def burn_subtitles(video_path, srt_path, output_path, alignment=2, fontsize=16,
                    font_name="Verdana", font_color="#FFFFFF",
                    border_color="#000000", border_width=2,
-                   bg_color="#000000", bg_opacity=0.0, mark=None):
+                   bg_color="#000000", bg_opacity=0.0, mark=None, clean=True):
     """
     Burns subtitles into the video using FFmpeg.
     Supports two modes:
@@ -675,6 +844,10 @@ def burn_subtitles(video_path, srt_path, output_path, alignment=2, fontsize=16,
     the captioned picture with the free-plan mark (the served ``wm_`` copy,
     main.mark_delivery), from the same decode. ``make_filter(vw, vh, video=,
     logo=, out=)`` is main.watermark_filter.
+
+    ``clean``: with ``mark``, False writes only the marked copy and keeps a
+    recipe for ``output_path`` instead (clean_twin.py), made from
+    ``video_path`` and the .ass ``srt_path``.
     """
     vf = subtitles_filter(srt_path, alignment=alignment, fontsize=fontsize,
                           font_name=font_name, font_color=font_color,
@@ -683,27 +856,44 @@ def burn_subtitles(video_path, srt_path, output_path, alignment=2, fontsize=16,
 
     tail = ['-c:a', 'copy', *video_encode_args(QUALITY), *METADATA_SCRUB,
             '-movflags', '+faststart']
-    outputs = [output_path]
     size = _video_size(video_path) if mark else None
+    clean = clean or not size or not str(srt_path).lower().endswith(".ass")
+    outputs = [output_path] if clean else []
     if size:
         logo_path, make_filter, mark_path = mark
         marked = make_filter(size[0], size[1], video="[sm]", logo="[1:v]", out="[m]")
+        captioned = f"[0:v]{vf},split=2[s][sm]" if clean else f"[0:v]{vf}[sm]"
         cmd = [
             'ffmpeg', '-y',
             '-i', video_path,
             '-i', logo_path,
-            '-filter_complex', f"[0:v]{vf},split=2[s][sm];{marked}",
-            '-map', '[s]', '-map', '0:a?', *tail, output_path,
+            '-filter_complex', f"{captioned};{marked}",
+            *(['-map', '[s]', '-map', '0:a?', *tail, output_path] if clean else []),
             '-map', '[m]', '-map', '0:a?', *tail, mark_path,
         ]
         outputs.append(mark_path)
     else:
         cmd = ['ffmpeg', '-y', '-i', video_path, '-vf', vf, *tail, output_path]
 
+    def done():
+        if not clean:
+            # Only the marked copy was encoded: keep how to make the clean one.
+            import clean_twin
+            clean_twin.write_recipe(output_path, video_path, srt_path)
+        return True
+
+    import gpu_burn
+    # The same pictures from the card when it can (gpu_burn.py), else ffmpeg.
+    stages = ([("ass", output_path)] if clean else []) + ([("mark", mark[2])] if size else [])
+    if gpu_burn.burn(video_path, stages, ass_vf=vf,
+                     mark=(mark[0], mark[1]) if size else None, video_size=size):
+        return done()
+
     _log(f"🎬 Burning subtitles: {' '.join(cmd)}")
     result = gpu_decode.run(
         lambda on_gpu: gpu_decode.on_card(cmd, video_path) if on_gpu else cmd,
-        lambda c: subprocess.run(c, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE),
+        lambda c: subprocess.run(c, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                 timeout=1800),
         ok=lambda r: r.returncode == 0 or finished_before_crash(r, outputs),
         path=video_path)
 
@@ -712,5 +902,5 @@ def burn_subtitles(video_path, srt_path, output_path, alignment=2, fontsize=16,
         _log(f"❌ FFmpeg Subtitle Error: {stderr_text}")
         raise Exception(f"FFmpeg failed: {stderr_text}")
 
-    return True
+    return done()
 

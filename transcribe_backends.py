@@ -62,6 +62,35 @@ _ASR_GATE = threading.Semaphore(_ASR_SLOTS)
 # once. Peak per transcription is ~4-6 GB on a 20 GB card (prod, 22-sep-2026).
 ASR_HOST_SLOTS = int(os.environ.get("ASR_HOST_SLOTS", "2"))
 ASR_LOCK_DIR = os.environ.get("ASR_LOCK_DIR", "output")
+# Seconds this process waited for a host slot (main.py reports it in JOB_CPU).
+ASR_WAIT = {"s": 0.0}
+# Media at least this long (seconds) may not take the last host slot, which
+# stays for shorter sources. In prod on 18-nov-2026 two long videos (50 and
+# 88 min, languages Parakeet does not cover) held both slots for an hour while
+# eight jobs, one of them a 3 MB clip, slept waiting for one. 0 turns it off.
+ASR_LONG_SECONDS = float(os.environ.get("ASR_LONG_SECONDS", "1800") or 0)
+
+
+class GpuUnavailable(Exception):
+    """The transcription would have to leave the card, and this process may
+    only transcribe on it (``require_gpu``)."""
+
+
+# Set by require_gpu(): a CUDA failure raises GpuUnavailable instead of
+# retrying whisper on the CPU.
+_gpu_only = False
+
+
+def require_gpu():
+    """From now on this process transcribes on the card or not at all.
+
+    For ``main.py --prepare-only``: a transcript prepared for another host is
+    only worth it on the GPU. Prepare processes that fell back to CPU
+    whisper filled the host's RAM and CPU while the renderer could have
+    transcribed for itself, and each kept its CUDA context on the card until
+    it exited (prod, 18-nov-2026)."""
+    global _gpu_only
+    _gpu_only = True
 
 
 class host_asr_slot:
@@ -70,13 +99,30 @@ class host_asr_slot:
     Blocks (polling once a second) until a slot is free. A crashed holder
     releases its lock with its file descriptor, so a slot can never leak.
     Degrades to a no-op where flock or the directory is unavailable.
+    ``timeout``: give up with TimeoutError after that many seconds without a
+    slot (a caller that has another way to get the work done).
+    ``media_seconds``: length of what will be transcribed. Media of at least
+    ``long_seconds`` never takes the last slot (with two or more slots), so a
+    short source never waits behind long ones only.
     """
 
-    def __init__(self, slots=None, lock_dir=None, poll=1.0):
+    def __init__(self, slots=None, lock_dir=None, poll=1.0, timeout=None,
+                 media_seconds=None, long_seconds=None):
         self.slots = ASR_HOST_SLOTS if slots is None else slots
         self.lock_dir = lock_dir or ASR_LOCK_DIR
         self.poll = poll
+        self.timeout = timeout
+        self.media_seconds = media_seconds
+        self.long_seconds = ASR_LONG_SECONDS if long_seconds is None else long_seconds
         self._fh = None
+
+    def usable_slots(self):
+        """How many of the slots (from index 0) this transcription may take."""
+        long_media = (self.long_seconds and self.media_seconds
+                      and self.media_seconds >= self.long_seconds)
+        if long_media and self.slots >= 2:
+            return self.slots - 1
+        return self.slots
 
     def __enter__(self):
         if self.slots <= 0:
@@ -87,8 +133,9 @@ class host_asr_slot:
         except Exception:
             return self
         announced = False
+        started = time.monotonic()
         while True:
-            for i in range(self.slots):
+            for i in range(self.usable_slots()):
                 path = os.path.join(self.lock_dir, f".asr-gpu-{i}.lock")
                 try:
                     fh = open(path, "a+")
@@ -97,15 +144,20 @@ class host_asr_slot:
                 try:
                     fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     self._fh = fh
+                    ASR_WAIT["s"] += time.monotonic() - started
                     return self
                 except OSError:
                     fh.close()
+            if self.timeout is not None and time.monotonic() - started >= self.timeout:
+                ASR_WAIT["s"] += time.monotonic() - started
+                raise TimeoutError("no free transcription slot")
             if not announced:
                 print("🎙️ Waiting for a free transcription slot…", flush=True)
                 announced = True
             time.sleep(self.poll)
 
-    def __exit__(self, *exc):
+    def release(self):
+        """Give the slot back (idempotent; ``__exit__`` calls it too)."""
         if self._fh is not None:
             try:
                 import fcntl
@@ -114,6 +166,9 @@ class host_asr_slot:
                 pass
             self._fh.close()
             self._fh = None
+
+    def __exit__(self, *exc):
+        self.release()
         return False
 
 
@@ -156,7 +211,107 @@ _whisper_key = None
 _whisper_lock = threading.Lock()
 # Set after a CUDA failure (e.g. VRAM exhausted by other models on the GPU)
 # so every later transcription goes straight to CPU instead of re-failing.
+# A transcription that finds the card full waits for room and tries the card
+# again before it gives up on it. Each host slot may hold a Parakeet of
+# several GB next to the other jobs' own contexts, so the card fills for the
+# seconds those take; the next one in then got "out of memory" and decoded its
+# whole source with whisper on the CPU, on several cores for as long as the
+# video lasts. ``ASR_CARD_WAIT`` is how long it waits (seconds, 0 = never).
+ASR_CARD_WAIT = float(os.environ.get("ASR_CARD_WAIT", "120") or 0)
+PARAKEET_CARD_MB = int(os.environ.get("PARAKEET_CARD_MB", "5500") or 0)
+WHISPER_CARD_MB = int(os.environ.get("WHISPER_CARD_MB", "3500") or 0)
+_CARD_FULL_HINTS = ("out of memory", "failed to allocate memory")
+
+
+def _card_free_mb():
+    """Free memory on the card in MB (None: no card, or it cannot be read)."""
+    try:
+        import gpu_decode
+        return gpu_decode._free_mb()
+    except Exception:
+        return None
+
+
+def _card_full(error):
+    text = str(error).lower()
+    return any(hint in text for hint in _CARD_FULL_HINTS)
+
+
+def wait_for_card(need_mb, seconds=None, sleep=None, poll=3.0):
+    """True once the card has ``need_mb`` free, waiting up to ``seconds``.
+
+    False when the wait is off, the time is up or the card cannot be read:
+    the caller then does what it did before there was a wait."""
+    if sleep is None:
+        sleep = time.sleep
+    seconds = ASR_CARD_WAIT if seconds is None else seconds
+    if seconds <= 0 or need_mb <= 0:
+        return False
+    waited = 0.0
+    while True:
+        free = _card_free_mb()
+        if free is None:
+            return False
+        if free >= need_mb:
+            return True
+        if waited >= seconds:
+            return False
+        if not waited:
+            print(f"⏳ [ASR] the card is full ({free} MB free, {need_mb} needed) "
+                  f"— waiting for room", flush=True)
+        step = min(poll, seconds - waited)
+        sleep(step)
+        waited += step
+
+
 _whisper_force_cpu = False
+
+
+def whisper_cpu_threads():
+    """Threads for whisper on the CPU (``WHISPER_CPU_THREADS``, default
+    min(8, cores)). Job processes run with OMP_NUM_THREADS=1, and ctranslate2
+    takes that as its default: measured in prod on 18-nov-2026, a fallen-back
+    large-v3-turbo decoded on one thread at about real time, so a 50-minute
+    video kept its job (and the GPU slot) for an hour."""
+    try:
+        n = int(os.environ.get("WHISPER_CPU_THREADS", "") or 0)
+    except ValueError:
+        n = 0
+    return n if n > 0 else max(1, min(8, os.cpu_count() or 1))
+
+
+from contextlib import contextmanager
+
+
+@contextmanager
+def _hf_offline():
+    """Temporarily force HuggingFace Hub offline mode (env + cached constant).
+
+    huggingface_hub evaluates ``HF_HUB_OFFLINE`` into ``constants.HF_HUB_OFFLINE``
+    at import time, so setting only ``os.environ`` after an earlier import has
+    no effect. Patching both avoids per-file ETag round-trips on cached models
+    without changing any model constructor signature.
+    """
+    prev_env = os.environ.get("HF_HUB_OFFLINE")
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    hfc = sys.modules.get("huggingface_hub.constants")
+    if hfc is None:
+        try:
+            import huggingface_hub.constants as hfc
+        except Exception:
+            hfc = None
+    prev_const = getattr(hfc, "HF_HUB_OFFLINE", None) if hfc is not None else None
+    if hfc is not None:
+        hfc.HF_HUB_OFFLINE = True
+    try:
+        yield
+    finally:
+        if prev_env is None:
+            os.environ.pop("HF_HUB_OFFLINE", None)
+        else:
+            os.environ["HF_HUB_OFFLINE"] = prev_env
+        if hfc is not None and prev_const is not None:
+            hfc.HF_HUB_OFFLINE = prev_const
 
 
 def _get_whisper_model():
@@ -174,7 +329,14 @@ def _get_whisper_model():
     with _whisper_lock:
         if _whisper_model is None or _whisper_key != key:
             from faster_whisper import WhisperModel
-            _whisper_model = WhisperModel(key[0], device=key[1], compute_type=key[2])
+            kwargs = {"cpu_threads": whisper_cpu_threads()} if key[1] == "cpu" else {}
+            try:
+                with _hf_offline():
+                    _whisper_model = WhisperModel(key[0], device=key[1], compute_type=key[2],
+                                                  **kwargs)
+            except Exception:
+                _whisper_model = WhisperModel(key[0], device=key[1], compute_type=key[2],
+                                              **kwargs)
             _whisper_key = key
     return _whisper_model, cfg["device"]
 
@@ -184,6 +346,12 @@ def _whisper_device():
 
 
 def _run_whisper_once(media_path, **params):
+    # A CPU decode keeps the host slot: the process still holds its CUDA
+    # context (~825 MB) until it exits, so the slot still stands for memory
+    # on the card. Handing it back let the next process in, which hit the
+    # same OOM and fell to the CPU too (prod, 18-nov-2026).
+    if _gpu_only and _whisper_device() == "cpu":
+        raise GpuUnavailable("whisper is configured for the CPU")
     gate = _ASR_GATE if _whisper_device() != "cpu" else _NULL_GATE
     # The model is fetched inside the gate: release_models() drains the gate
     # before unloading, so a transcription can never start on a model that is
@@ -219,6 +387,29 @@ def run_whisper_transcription(media_path, **params):
     except RuntimeError as e:
         if _whisper_force_cpu or "cuda" not in str(e).lower():
             raise
+        if _gpu_only:
+            with _whisper_lock:
+                _whisper_model = None
+            raise GpuUnavailable(f"whisper GPU failed ({e})") from e
+        if _card_full(e):
+            with _whisper_lock:
+                failed, _whisper_model = _whisper_model, None
+            try:
+                # Unloaded, not only dropped: its weights would stay on the
+                # card through the wait (see release_models).
+                failed.model.unload_model()
+            except Exception:
+                pass
+            del failed
+            if wait_for_card(WHISPER_CARD_MB):
+                print("🎙️ [ASR] room on the card again — whisper tries it once more",
+                      flush=True)
+                try:
+                    return _run_whisper_once(media_path, **params)
+                except RuntimeError as again:
+                    if "cuda" not in str(again).lower():
+                        raise
+                    e = again
         print(f"⚠️ [ASR] whisper GPU failed ({e}) — retrying on CPU", flush=True)
         _whisper_force_cpu = True
         with _whisper_lock:
@@ -318,17 +509,128 @@ def vad_load_kwargs():
     return {"sess_options": opts, "providers": ["CPUExecutionProvider"]}
 
 
+# Where the last Parakeet load runs: "cuda", "cpu", or None before any load.
+# main.py reports it in the job's JOB_CPU line.
+PARAKEET_DEVICE = None
+
+
+def onnxruntime_device():
+    """"cuda" when the installed onnxruntime build has the CUDA provider.
+
+    onnxruntime and onnxruntime-gpu are two wheels of one import package, and
+    whichever was unpacked last is the build that runs. With the CPU wheel on
+    top, asking for CUDAExecutionProvider only raises a UserWarning and
+    Parakeet silently runs on the CPU: many times slower, on every core.
+    """
+    try:
+        import onnxruntime as rt
+        providers = rt.get_available_providers()
+    except Exception:
+        return "cpu"
+    return "cuda" if "CUDAExecutionProvider" in providers else "cpu"
+
+
+PARAKEET_HF_REPO = "istupakov/parakeet-tdt-0.6b-v3-onnx"
+
+
+def _plain_parakeet_dir():
+    """The model's files as ordinary files in one directory, copied once from
+    the hub cache (see ``_load_parakeet``). Several job processes may get here
+    together: each copies to its own temp dir and the first rename wins."""
+    import shutil
+    import tempfile
+    from huggingface_hub import try_to_load_from_cache
+    # Not snapshot_download: the cache only has the files the loader asked
+    # for, and an incomplete snapshot is an error there.
+    cached = try_to_load_from_cache(PARAKEET_HF_REPO, "encoder-model.onnx")
+    if not isinstance(cached, str):
+        raise RuntimeError("Parakeet is not in the hub cache")
+    snap = os.path.dirname(cached)
+    root = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(snap))),
+                        "openshorts-plain")
+    target = os.path.join(root, f"parakeet-{os.path.basename(snap)}")
+    if os.path.isdir(target):
+        return target
+    os.makedirs(root, exist_ok=True)
+    tmp = tempfile.mkdtemp(dir=root, prefix=".copy-")
+    try:
+        for name in os.listdir(snap):
+            if "int8" in name:
+                continue          # the quantised twin is never loaded
+            shutil.copyfile(os.path.join(snap, name), os.path.join(tmp, name))
+        try:
+            os.rename(tmp, target)
+        except OSError:
+            if not os.path.isdir(target):
+                raise
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return target
+
+
+def _load_parakeet(onnx_asr):
+    """Load Parakeet from the hub cache. A cache written by a recent
+    huggingface_hub keeps every file as a link into its own blob directory,
+    and onnxruntime refuses a model whose external weights (``.onnx.data``)
+    resolve outside the model file's directory: the load then fails on a
+    fresh cache while an old one still works. Same files from a plain
+    directory load fine, so that is the fallback."""
+    kwargs = dict(providers=parakeet_providers(), sess_options=parakeet_session_options())
+
+    def _try_load():
+        try:
+            return onnx_asr.load_model(PARAKEET_MODEL_ID, **kwargs)
+        except Exception as e:
+            if "External data path" not in str(e):
+                raise
+        return onnx_asr.load_model(PARAKEET_MODEL_ID, _plain_parakeet_dir(), **kwargs)
+
+    try:
+        with _hf_offline():
+            return _try_load()
+    except Exception:
+        return _try_load()
+
+
 def _get_parakeet_model():
-    global _parakeet_model
+    global _parakeet_model, PARAKEET_DEVICE
     with _parakeet_lock:
         if _parakeet_model is None:
             import onnx_asr
-            model = onnx_asr.load_model(PARAKEET_MODEL_ID, providers=parakeet_providers(),
-                                        sess_options=parakeet_session_options())
-            vad = onnx_asr.load_vad("silero", **vad_load_kwargs())
+            model = _load_parakeet(onnx_asr)
+            try:
+                with _hf_offline():
+                    vad = onnx_asr.load_vad("silero", **vad_load_kwargs())
+            except Exception:
+                vad = onnx_asr.load_vad("silero", **vad_load_kwargs())
             _parakeet_model = model.with_vad(
                 vad, batch_size=PARAKEET_VAD_BATCH).with_timestamps()
+            PARAKEET_DEVICE = onnxruntime_device()
+            if PARAKEET_DEVICE != "cuda":
+                print("⚠️ [ASR] parakeet runs on the CPU: this onnxruntime build "
+                      "has no CUDAExecutionProvider", flush=True)
     return _parakeet_model
+
+
+def _drop_parakeet():
+    """Drop the Parakeet singleton (its onnxruntime CUDA arena) before whisper
+    loads in the same process. Measured in prod on 18-nov-2026: a job whose
+    video Parakeet rejected still held ~7 GB of the card when whisper loaded,
+    whisper hit CUDA OOM and the whole transcription went to the CPU."""
+    global _parakeet_model
+    for _ in range(_ASR_SLOTS):
+        _ASR_GATE.acquire()
+    try:
+        with _parakeet_lock:
+            parakeet, _parakeet_model = _parakeet_model, None
+    finally:
+        for _ in range(_ASR_SLOTS):
+            _ASR_GATE.release()
+    if parakeet is None:
+        return
+    del parakeet
+    import gc
+    gc.collect()
 
 
 def release_models():
@@ -432,16 +734,149 @@ def _words_from_tokens(tokens, timestamps, seg_start, seg_end):
     return words
 
 
-def _transcribe_with_parakeet(media_path):
-    wav_path = _extract_wav(media_path)
+# --- the spoken language, before Parakeet -----------------------------------
+#
+# Parakeet writes a language it does not cover as noise, the result is
+# rejected and whisper transcribes the source again: such a video pays for two
+# transcriptions, and the wasted one is the one that takes the most room on
+# the card. With ``ASR_LANGUAGE_PROBE=1`` a small whisper listens to a few
+# windows of the audio on the CPU first, and a source it is sure is in none of
+# Parakeet's languages goes straight to whisper. It only ever skips Parakeet:
+# an unsure answer, or any failure, leaves the order as it was.
+#
+# It also catches what the rejection cannot: speech in a language Parakeet
+# does not cover sometimes comes out as words that read as English, and that
+# transcript was accepted, captions and all.
+LANGUAGE_PROBE_MODEL = os.environ.get("ASR_LANGUAGE_PROBE_MODEL", "tiny").strip() or "tiny"
+LANGUAGE_PROBE_SECONDS = 30.0
+LANGUAGE_PROBE_AT = (0.15, 0.5, 0.85)       # where in the audio each window starts
+
+
+def language_probe_enabled():
+    return os.environ.get("ASR_LANGUAGE_PROBE", "0").strip() == "1"
+
+
+def language_probe_min():
+    """How sure every window has to be (``ASR_LANGUAGE_PROBE_MIN``, 0.7).
+
+    Checked against transcripts the pipeline had kept: at 0.7 the probe named
+    most of the sources whisper ended up transcribing, and every source it
+    named that Parakeet had passed as English was noise that happened to
+    read as English. Higher floors only let more of both through."""
     try:
-        # 16kHz mono s16le wav -> 32000 bytes per second of audio.
-        try:
-            duration = os.path.getsize(wav_path) / 32000.0
-        except OSError:
-            duration = 0.0
+        return float(os.environ.get("ASR_LANGUAGE_PROBE_MIN", "") or 0.7)
+    except ValueError:
+        return 0.7
+
+
+class ParakeetSkipped(Exception):
+    """The source is spoken in a language Parakeet does not cover."""
+
+
+def _probe_windows(wav_path):
+    """A few 30 s stretches of a 16 kHz mono s16le wav, as float arrays."""
+    import wave
+    import numpy as np
+    out = []
+    with wave.open(wav_path, "rb") as w:
+        rate, total = w.getframerate(), w.getnframes()
+        size = int(LANGUAGE_PROBE_SECONDS * rate)
+        if total <= size:
+            starts = [0]
+        else:
+            starts = sorted({int((total - size) * at) for at in LANGUAGE_PROBE_AT})
+        for start in starts:
+            w.setpos(start)
+            frames = w.readframes(size)
+            if frames:
+                out.append(np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0)
+    return out
+
+
+def _language_probe_model():
+    from faster_whisper import WhisperModel
+    return WhisperModel(LANGUAGE_PROBE_MODEL, device="cpu", compute_type="int8",
+                        cpu_threads=2)
+
+
+def _window_languages(wav_path):
+    """[(language, probability)] for each window that had speech in it."""
+    model = _language_probe_model()
+    try:
+        heard = []
+        for audio in _probe_windows(wav_path):
+            try:
+                language, probability, _all = model.detect_language(
+                    audio=audio, vad_filter=True)
+            except Exception:
+                continue        # a window of silence or music: no answer
+            if language:
+                heard.append((language, float(probability)))
+        return heard
+    finally:
+        del model
+
+
+def language_outside_parakeet(wav_path):
+    """(language, probability) when the audio is surely in a language Parakeet
+    does not cover, else None.
+
+    Sure means every window that had speech named a language outside the set
+    with at least ``language_probe_min()``, and more than one window did when
+    the audio is long enough for several. The windows need not agree on which
+    one: close languages are told apart badly, and neither is Parakeet's."""
+    if not language_probe_enabled():
+        return None
+    try:
+        expected = len(_probe_windows(wav_path))
+        heard = _window_languages(wav_path)
+    except Exception as e:
+        print(f"⚠️ [ASR] language probe skipped ({type(e).__name__}: {e})", flush=True)
+        return None
+    if not heard or len(heard) < min(2, expected):
+        return None
+    floor = language_probe_min()
+    if any(lang in PARAKEET_LANGS or prob < floor for lang, prob in heard):
+        return None
+    names = [lang for lang, _ in heard]
+    return max(set(names), key=names.count), min(prob for _, prob in heard)
+
+
+def _transcribe_with_parakeet(media_path):
+    # When the language probe is off and Parakeet isn't loaded yet, overlap
+    # ffmpeg WAV extraction with ONNX/CUDA model loading so extraction is free.
+    overlap_load = (_parakeet_model is None and not language_probe_enabled())
+    wav_holder = [None, None]  # [path, exc]
+    wav_thread = None
+    if overlap_load:
+        def _bg_wav():
+            try:
+                wav_holder[0] = _extract_wav(media_path)
+            except BaseException as exc:
+                wav_holder[1] = exc
+        wav_thread = threading.Thread(target=_bg_wav, daemon=True)
+        wav_thread.start()
+        wav_path = None
+    else:
+        wav_path = _extract_wav(media_path)
+    try:
+        if not overlap_load:
+            outside = language_outside_parakeet(wav_path)
+            if outside:
+                raise ParakeetSkipped(
+                    f"spoken language '{outside[0]}' ({outside[1]:.2f}) is not one of parakeet's")
         with _ASR_GATE:
             model = _get_parakeet_model()  # inside the gate: see release_models
+            if wav_thread is not None:
+                wav_thread.join()
+                if wav_holder[1] is not None:
+                    raise wav_holder[1]
+                wav_path = wav_holder[0]
+            # 16kHz mono s16le wav -> 32000 bytes per second of audio.
+            try:
+                duration = os.path.getsize(wav_path) / 32000.0
+            except OSError:
+                duration = 0.0
             progress = _TranscribeProgress(duration)
             results = []
             for seg in model.recognize(wav_path):
@@ -449,15 +884,22 @@ def _transcribe_with_parakeet(media_path):
                 progress.update(float(seg.end))
             progress.update(progress.total)
         transcript = _parakeet_transcript(results)
+        if _parakeet_fallback_reason(transcript) is not None:
+            # transcribe_media throws this away for whisper: no repair.
+            return transcript
         # Outside the parakeet gate on purpose: the repair takes it again for
         # whisper, and the semaphore is not re-entrant.
         _repair_script_drift(transcript, wav_path)
         return transcript
     finally:
-        try:
-            os.remove(wav_path)
-        except OSError:
-            pass
+        if wav_thread is not None and wav_thread.is_alive():
+            wav_thread.join(timeout=5.0)
+            wav_path = wav_path or wav_holder[0]
+        if wav_path:
+            try:
+                os.remove(wav_path)
+            except OSError:
+                pass
 
 
 def _parakeet_transcript(results):
@@ -534,6 +976,8 @@ def _whisper_span(audio, language):
     the user-facing progress lines are not printed once per span.
     """
     params = dict(WHISPER_TRANSCRIBE_PARAMS, language=language, vad_filter=False)
+    if _gpu_only and _whisper_device() == "cpu":
+        raise GpuUnavailable("whisper is configured for the CPU")
     gate = _ASR_GATE if _whisper_device() != "cpu" else _NULL_GATE
     with gate:
         model, _device = _get_whisper_model()
@@ -647,6 +1091,32 @@ def _has_audio_stream(media_path) -> bool:
         return True  # probe failed — don't block, let the backend try
 
 
+def media_seconds(media_path):
+    """Container duration in seconds (ffprobe), or None when unknown."""
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "csv=p=0", media_path],
+            capture_output=True, text=True, timeout=60,
+        )
+        value = float(out.stdout.strip().splitlines()[0])
+        return value if value > 0 else None
+    except Exception:
+        return None
+
+
+def _parakeet_gets_another_try(error):
+    """True when Parakeet failed for lack of room on the card and the room
+    came back: its arena is dropped first, so the wait sees what is left."""
+    if _gpu_only or not _card_full(error) or ASR_CARD_WAIT <= 0:
+        return False
+    try:
+        _drop_parakeet()
+    except Exception:
+        return False
+    return wait_for_card(PARAKEET_CARD_MB)
+
+
 def transcribe_media(media_path):
     """Transcribe with the configured backend, falling back to whisper."""
     # Silent videos (AI-generated clips, muted screen recordings) have no audio
@@ -661,17 +1131,30 @@ def transcribe_media(media_path):
     backend = os.environ.get("TRANSCRIBE_BACKEND", "whisper").strip().lower()
 
     if backend == "parakeet":
+        for attempt in (1, 2):
+            try:
+                transcript = _transcribe_with_parakeet(media_path)
+                reason = _parakeet_fallback_reason(transcript)
+                if reason is None:
+                    print(f"🎙️ [ASR] parakeet ok: lang={transcript['language']} "
+                          f"segments={len(transcript['segments'])}")
+                    return transcript
+                print(f"⚠️ [ASR] parakeet result rejected ({reason}) — "
+                      f"falling back to whisper")
+            except ParakeetSkipped as e:
+                print(f"🎙️ [ASR] {e} — straight to whisper", flush=True)
+            except Exception as e:
+                if attempt == 1 and _parakeet_gets_another_try(e):
+                    print("🎙️ [ASR] room on the card again — parakeet tries it "
+                          "once more", flush=True)
+                    continue
+                print(f"⚠️ [ASR] parakeet failed ({type(e).__name__}: {e}) — "
+                      f"falling back to whisper")
+            break
+        # Whisper needs the card's memory that Parakeet's arena still holds.
         try:
-            transcript = _transcribe_with_parakeet(media_path)
-            reason = _parakeet_fallback_reason(transcript)
-            if reason is None:
-                print(f"🎙️ [ASR] parakeet ok: lang={transcript['language']} "
-                      f"segments={len(transcript['segments'])}")
-                return transcript
-            print(f"⚠️ [ASR] parakeet result rejected ({reason}) — "
-                  f"falling back to whisper")
+            _drop_parakeet()
         except Exception as e:
-            print(f"⚠️ [ASR] parakeet failed ({type(e).__name__}: {e}) — "
-                  f"falling back to whisper")
+            print(f"⚠️ [ASR] could not release parakeet ({type(e).__name__}: {e})")
 
     return _transcribe_with_whisper(media_path)

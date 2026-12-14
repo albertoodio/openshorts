@@ -29,6 +29,14 @@ Guard rails, each one a cost that would otherwise scale with the channel:
 - ``max_minutes`` per video (the first N minutes of a long stream), so one
   two-hour live does not empty the month;
 - YouTube Shorts are skipped: they already are short-form.
+
+Twitch (``AUTOPILOT_TWITCH=1``, once Upload-Post lists Twitch broadcasts):
+the same loop also reads the past broadcasts of a Twitch account connected to
+the profile (``platform=twitch``). A broadcast still live is left for a later
+tick, and instead of the first ``max_minutes`` of a stream (usually the
+"starting soon" screen) the job clips the stretch its viewers clipped most
+(``twitch_signals.best_stretch``), when they clipped anything. Twitch video
+ids are stored as ``twitch:<id>`` so they can never collide with YouTube ids.
 """
 import asyncio
 import os
@@ -42,6 +50,8 @@ from pydantic import BaseModel
 from sqlalchemy import and_, delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 
+import social_platforms
+
 from . import database
 from .config import settings
 from .models import AutopilotRun, AutopilotSettings, UploadPostProfile, User
@@ -51,7 +61,27 @@ router = APIRouter()
 API_BASE = "https://api.upload-post.com/api"
 
 PAID_PLANS = ("starter", "creator", "pro")
-PUBLISH_PLATFORMS = ("tiktok", "instagram", "youtube")
+PUBLISH_PLATFORMS = social_platforms.PLATFORMS
+TWITCH_PREFIX = "twitch:"
+
+
+def twitch_enabled() -> bool:
+    """Twitch as a source is off until Upload-Post serves ``platform=twitch``."""
+    return os.environ.get("AUTOPILOT_TWITCH", "").strip() == "1"
+
+
+def channel_sources(accounts: dict) -> List[str]:
+    """The source platforms to read for a profile, in a stable order.
+
+    ``accounts`` is ``fetch_social_accounts``; empty means it could not be read,
+    and then only YouTube is tried, exactly as before Twitch existed.
+    """
+    if not accounts:
+        return ["youtube"]
+    out = [p for p in ("youtube",) if p in accounts]
+    if twitch_enabled() and "twitch" in accounts:
+        out.append("twitch")
+    return out
 MAX_MINUTES_CHOICES = (10, 20, 30, 45, 60, 90)
 DEFAULT_MAX_MINUTES = 30
 DEFAULT_CLIPS_TO_PUBLISH = 3
@@ -111,6 +141,8 @@ def pick_new_videos(media: Iterable[dict], baseline: Optional[datetime],
         published = parse_ts((item or {}).get("timestamp"))
         if not vid or published is None or vid in seen_ids:
             continue
+        if item.get("is_live"):
+            continue  # a broadcast still running: its VOD is not finished yet
         if published <= baseline or now - published > max_age:
             continue
         out.append(item)
@@ -191,6 +223,47 @@ def outcome_from_process(status_code: int, body) -> dict:
     return {"status": FAILED, "reason": f"http_{status_code}", "job_id": None, "retry": False}
 
 
+# What a run that made no clips says to the person, next to the ``reason``
+# code a program reads. "Skipped" alone looked like Autopilot doing nothing:
+# most first clicks on "clip it" land on a Short (the channel's latest uploads
+# are often the shorts we posted there ourselves).
+REASON_MESSAGES = {
+    "youtube_short": ("This video is already a YouTube Short, so there is nothing to cut. "
+                      "Autopilot makes shorts from your regular, longer videos."),
+    "private_video": ("This video is private on YouTube. Set it to Unlisted or Public "
+                      "and try again."),
+    "out_of_minutes": "You are out of minutes for this period.",
+    "too_short": "This video is too short to clip.",
+    "unavailable": ("YouTube is not serving this video yet (private or still processing). "
+                    "Try again in a while."),
+    "low_quality": "YouTube only offered a low quality copy of this video, so it was not clipped.",
+    "url_ingest_disabled": "Links are disabled on this server.",
+    "still_live": "This broadcast is still live. It is clipped once it ends.",
+    "timeout": "The job did not finish. Try again.",
+    "processing_failed": "Processing failed. Try again.",
+    "publish_partial": "The clips are ready, but some could not be scheduled.",
+}
+ONLY_SHORTS_MESSAGE = (
+    "The videos tried on this channel so far are all Shorts, and a Short has nothing left "
+    "to cut. Autopilot makes shorts from regular, longer videos. If the channel has none "
+    "yet, paste any video link in the clip generator instead.")
+
+
+def reason_message(reason) -> Optional[str]:
+    """The sentence for a run's ``reason``, or None (clipped, or a code with
+    no sentence of its own)."""
+    return REASON_MESSAGES.get(reason or "")
+
+
+def only_shorts(runs: Iterable) -> bool:
+    """True when every run so far was skipped as a Short: this channel has
+    given Autopilot nothing it can clip, and the page says so in words."""
+    runs = list(runs or [])
+    return bool(runs) and all(
+        getattr(r, "status", None) == SKIPPED and getattr(r, "reason", None) == "youtube_short"
+        for r in runs)
+
+
 def clean_platforms(values) -> List[str]:
     """Keep the platforms Autopilot can publish to, in a stable order."""
     wanted = {str(v).lower() for v in (values or [])}
@@ -218,25 +291,76 @@ def _headers():
     return {"Authorization": f"Apikey {settings.managed_upload_post_key}"}
 
 
-async def fetch_channel_videos(profile: str, limit: int = CHANNEL_LIST_LIMIT) -> List[dict]:
-    """The latest uploads of the YouTube channel connected to ``profile``."""
+def normalise_media(items, platform: str) -> List[dict]:
+    """Tag each listed video with its ``source``; Twitch ids get their prefix.
+
+    Upload-Post returns a Twitch broadcast's title as ``title`` and a YouTube
+    upload's as ``caption``; both end up in ``caption``.
+    """
+    out = []
+    for m in items or []:
+        if not isinstance(m, dict) or not m.get("id"):
+            continue
+        m = dict(m)
+        m["source"] = platform
+        if platform == "twitch":
+            raw = str(m["id"])
+            m["source_id"] = raw[len(TWITCH_PREFIX):] if raw.startswith(TWITCH_PREFIX) else raw
+            m["id"] = TWITCH_PREFIX + m["source_id"]
+            m["permalink"] = m.get("permalink") or f"https://www.twitch.tv/videos/{m['source_id']}"
+        if not m.get("caption") and m.get("title"):
+            m["caption"] = m["title"]
+        out.append(m)
+    return out
+
+
+async def fetch_channel_videos(profile: str, limit: int = CHANNEL_LIST_LIMIT,
+                               platform: str = "youtube") -> List[dict]:
+    """The latest uploads (YouTube) or past broadcasts (Twitch) of the account
+    connected to ``profile``, each tagged with its ``source``."""
     async with httpx.AsyncClient(timeout=30) as client:
         resp = await client.get(
             f"{API_BASE}/uploadposts/media", headers=_headers(),
-            params={"platform": "youtube", "user": profile, "limit": limit})
+            params={"platform": platform, "user": profile, "limit": limit})
     try:
         data = resp.json()
     except ValueError:
         data = {}
     if resp.status_code == 200 and data.get("success") is not False:
-        return [m for m in (data.get("media") or []) if isinstance(m, dict)]
+        return normalise_media(data.get("media"), platform)
     message = str(data.get("error") or data.get("message") or "").lower()
-    if "not have a youtube" in message or "not associated" in message:
-        raise ChannelError("youtube_not_connected")
+    if f"not have a {platform}" in message or "not associated" in message:
+        raise ChannelError(f"{platform}_not_connected")
     if "reauth" in message or "expired" in message or "revoked" in message \
             or resp.status_code in (401, 403):
-        raise ChannelError("youtube_reauth_required")
+        raise ChannelError(f"{platform}_reauth_required")
     raise ChannelError("channel_unavailable")
+
+
+async def fetch_all_videos(profile: str, limit: int = CHANNEL_LIST_LIMIT,
+                           accounts: Optional[dict] = None) -> List[dict]:
+    """Videos from every connected source. Raises the first source's error only
+    when no source could be read (one broken connection must not stop the
+    other)."""
+    if accounts is None:
+        try:
+            accounts = await fetch_social_accounts(profile)
+        except Exception:
+            accounts = {}
+    sources = channel_sources(accounts)
+    if not sources:
+        raise ChannelError("youtube_not_connected")
+    media, errors = [], []
+    for platform in sources:
+        try:
+            media.extend(await fetch_channel_videos(profile, limit, platform))
+        except ChannelError as e:
+            errors.append(e)
+    if errors and len(errors) == len(sources):
+        raise errors[0]
+    media.sort(key=lambda m: parse_ts(m.get("timestamp")) or datetime.min.replace(
+        tzinfo=timezone.utc), reverse=True)
+    return media
 
 
 async def fetch_social_accounts(profile: str) -> dict:
@@ -315,16 +439,9 @@ async def _upload_clip(profile: str, file_path: str, clip: dict, platforms: List
         "scheduled_date": when,
         "timezone": tz_name or "UTC",
     }
-    if "tiktok" in platforms:
-        data["tiktok_title"] = description
-        data["post_mode"] = os.environ.get("TIKTOK_POST_MODE", "MEDIA_UPLOAD").strip()
-    if "instagram" in platforms:
-        data["instagram_title"] = description
-        data["media_type"] = "REELS"
-    if "youtube" in platforms:
-        data["youtube_title"] = title
-        data["youtube_description"] = description
-        data["privacyStatus"] = "public"
+    data.update(social_platforms.upload_fields(
+        platforms, title=title, description=description,
+        tiktok_post_mode=os.environ.get("TIKTOK_POST_MODE", "MEDIA_UPLOAD").strip()))
     files = {"video": (os.path.basename(file_path), content, "video/mp4")}
     async with httpx.AsyncClient(timeout=300) as client:
         resp = await client.post(f"{API_BASE}/upload", headers=_headers(),
@@ -396,7 +513,7 @@ async def _claim(user_id, video: dict, trigger: str) -> Optional[uuid.UUID]:
             async with s.begin():
                 s.add(AutopilotRun(
                     id=run_id, user_id=user_id, video_id=video["id"],
-                    video_url=video.get("permalink") or f"https://www.youtube.com/watch?v={video['id']}",
+                    video_url=video_url(video),
                     video_title=(video.get("caption") or "")[:300] or None,
                     thumbnail_url=video.get("thumbnail_url"),
                     published_at=parse_ts(video.get("timestamp")),
@@ -405,6 +522,14 @@ async def _claim(user_id, video: dict, trigger: str) -> Optional[uuid.UUID]:
     except IntegrityError:
         return None
     return run_id
+
+
+def video_url(video: dict) -> str:
+    if video.get("permalink"):
+        return video["permalink"]
+    if str(video.get("id", "")).startswith(TWITCH_PREFIX):
+        return f"https://www.twitch.tv/videos/{video['id'][len(TWITCH_PREFIX):]}"
+    return f"https://www.youtube.com/watch?v={video['id']}"
 
 
 async def _update_run(run_id, **values):
@@ -422,7 +547,8 @@ async def _drop_run(run_id):
 # --------------------------------------------------------------------------- #
 # Submitting a job through the normal pipeline
 # --------------------------------------------------------------------------- #
-async def _submit(user_id, email, run_id, video_url: str, max_minutes: int) -> dict:
+async def _submit(user_id, email, run_id, video_url: str, max_minutes: int,
+                  source_range=None) -> dict:
     """``POST /api/process`` in-process, as the user, and record the outcome."""
     from .auth import issue_jwt
     if _app is None:
@@ -437,6 +563,10 @@ async def _submit(user_id, email, run_id, video_url: str, max_minutes: int) -> d
         "max_minutes": max_minutes,
         "auto_hook": "1",
     }
+    if source_range:
+        # The stretch viewers clipped most, billed alone (plan_source_range).
+        body.pop("max_minutes", None)
+        body["source_start"], body["source_end"] = source_range
     try:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=_app),
                                      base_url=base, timeout=600) as client:
@@ -468,6 +598,13 @@ async def _start_video(user, video: dict, trigger: str, max_minutes: int) -> dic
     run_id = await _claim(user.id, video, trigger)
     if run_id is None:
         return {"status": "duplicate", "reason": "already_picked", "job_id": None}
+    if video.get("source") == "twitch":
+        if video.get("is_live"):
+            await _drop_run(run_id)  # not finished: a later tick takes it
+            return {"status": SKIPPED, "reason": "still_live", "job_id": None}
+        stretch = await twitch_stretch(video, max_minutes)
+        return await _submit(user.id, user.email, run_id, video_url(video), max_minutes,
+                             source_range=stretch)
     if await is_youtube_private(video["id"]):
         if trigger != "manual":
             # Scheduled uploads are often private until they go live: let the
@@ -483,6 +620,26 @@ async def _start_video(user, video: dict, trigger: str, max_minutes: int) -> dic
         return {"status": SKIPPED, "reason": "youtube_short", "job_id": None}
     url = video.get("permalink") or f"https://www.youtube.com/watch?v={video['id']}"
     return await _submit(user.id, user.email, run_id, url, max_minutes)
+
+
+async def twitch_stretch(video: dict, max_minutes: int):
+    """``(start, end)`` of the ``max_minutes`` the stream's viewers clipped most,
+    or None (no signal, no Twitch credentials, or the broadcast fits)."""
+    import twitch_signals
+    total = float(video.get("duration_seconds") or 0)
+    length = float(max_minutes or DEFAULT_MAX_MINUTES) * 60.0
+    if total and total <= length:
+        return None
+    try:
+        clips = await asyncio.to_thread(twitch_signals.fetch_viewer_clips,
+                                        str(video.get("source_id") or ""))
+    except Exception:
+        return None
+    stretch = twitch_signals.best_stretch(clips, total, length)
+    if stretch:
+        print(f"🤖 Autopilot Twitch {video.get('source_id')}: clipping "
+              f"{stretch[0] / 60:.0f}-{stretch[1] / 60:.0f} min ({len(clips)} viewer clips)")
+    return stretch
 
 
 # --------------------------------------------------------------------------- #
@@ -502,7 +659,7 @@ async def check_user(user_id) -> Optional[str]:
         await _set_check_result(user_id, "youtube_not_connected")
         return "youtube_not_connected"
     try:
-        media = await fetch_channel_videos(profile)
+        media = await fetch_all_videos(profile)
     except ChannelError as e:
         await _set_check_result(user_id, e.code)
         return e.code
@@ -705,6 +862,7 @@ def _run_view(r: AutopilotRun) -> dict:
         "trigger": r.trigger,
         "status": r.status,
         "reason": r.reason,
+        "message": reason_message(r.reason),
         "job_id": r.job_id,
         "clips_count": r.clips_count,
         "posted_count": r.posted_count,
@@ -731,19 +889,24 @@ async def get_autopilot(request: Request):
             accounts = await fetch_social_accounts(profile)
         except Exception:
             accounts = {}
+    runs = await _recent_runs(user.id)
     return {
         "eligible": eligible(user),
         "plan": user.plan,
         "settings": _settings_view(prefs),
         "accounts": accounts,
         "youtube": accounts.get("youtube"),
+        "twitch": accounts.get("twitch") if twitch_enabled() else None,
+        "twitch_available": twitch_enabled(),
         "limits": {
             "daily_auto": DAILY_AUTO_LIMIT,
             "max_minutes_choices": list(MAX_MINUTES_CHOICES),
             "max_clips_to_publish": MAX_CLIPS_TO_PUBLISH,
             "platforms": list(PUBLISH_PLATFORMS),
         },
-        "runs": [_run_view(r) for r in await _recent_runs(user.id)],
+        "runs": [_run_view(r) for r in runs],
+        # Said once for the channel, not only on each skipped row.
+        "notice": ONLY_SHORTS_MESSAGE if only_shorts(runs) else None,
     }
 
 
@@ -807,7 +970,7 @@ async def list_channel_videos(request: Request):
     if not profile:
         return {"videos": [], "error": "youtube_not_connected"}
     try:
-        media = await fetch_channel_videos(profile)
+        media = await fetch_all_videos(profile)
     except ChannelError as e:
         return {"videos": [], "error": e.code}
     ids = [m.get("id") for m in media if m.get("id")]
@@ -824,6 +987,8 @@ async def list_channel_videos(request: Request):
         "url": m.get("permalink"),
         "thumbnail_url": m.get("thumbnail_url"),
         "published_at": m.get("timestamp"),
+        "source": m.get("source") or "youtube",
+        "is_live": bool(m.get("is_live")),
         "run": runs.get(m.get("id")),
     } for m in media if m.get("id")], "error": None}
 
@@ -847,7 +1012,7 @@ async def run_now(payload: ManualRun, request: Request):
         raise HTTPException(status_code=400, detail={"error": "youtube_not_connected",
                                                      "message": "Connect your YouTube channel first."})
     try:
-        media = await fetch_channel_videos(profile, limit=50)
+        media = await fetch_all_videos(profile, limit=50)
     except ChannelError as e:
         raise HTTPException(status_code=400, detail={"error": e.code, "message": "Could not read your channel."})
     video = next((m for m in media if m.get("id") == payload.video_id), None)
@@ -869,4 +1034,5 @@ async def run_now(payload: ManualRun, request: Request):
         raise HTTPException(status_code=429, detail=(
             "You already have the maximum number of jobs running. Try again in a few minutes."
             if result.get("reason") == "busy" else "Could not start the job. Try again shortly."))
-    return {"status": result["status"], "reason": result.get("reason"), "job_id": result.get("job_id")}
+    return {"status": result["status"], "reason": result.get("reason"),
+            "message": reason_message(result.get("reason")), "job_id": result.get("job_id")}

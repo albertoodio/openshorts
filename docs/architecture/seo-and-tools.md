@@ -26,8 +26,15 @@ naming the Cloud price in the same breath: both are true of different editions,
 and quoting only the first makes AI answers describe the paid product as free.
 
 The public `/gta-5-clips` page states the silent-footage thresholds and ceiling
-(see `clip-selection.md`); if that behaviour changes, change
+(see `clip-selection.md`), and `/gta-6-clips` and `/wow-forever-clips` state the
+same thresholds and the stretch sizes; if that behaviour changes, change them in
 `dashboard/seo/pages.js` too.
+
+The gaming pages (`/gta-6-clips`, `/wow-forever-clips`) are answer-first: each
+question is an H2 followed by a 40-60 word answer in bold, then the detail, and
+the same question/answer pairs feed the FAQPage node (`qaSections` / `qaFaq` in
+`seo/pages.js`). Console, recorder and publisher-policy facts on them carry the
+vendor page and the date it was checked; re-check those before editing.
 
 ## Site navigation (`seo/nav.js`)
 
@@ -45,11 +52,21 @@ Topic clusters: `seo/hub-pages.js` builds the hubs `/platforms`, `/use-cases`
 and `/how-to`. Pages created inside a cluster live under its path
 (`/platforms/youtube`, `/use-cases/sermons`, `/how-to/clip-a-youtube-video`);
 pages that already ranked on a flat URL (`/podcast-to-shorts`, `/gta-5-clips`,
-`/auto-clip`, `/how-openshorts-works`, ...) keep it and only point their
+`/how-openshorts-works`, ...) keep it and only point their
 breadcrumb at the hub. Never move an established URL; a moved page gets a 301
 in `nginx.conf` for the clean path, `.html` and the trailing slash. Hub cards,
 footer entries marked `optional` and llms.txt key pages render only when the
 page is built, so they can name a page another module adds.
+
+Blog: `seo/blog-pages.js` builds `/blog` (an index, newest first) and its posts
+under `/blog/<slug>`. A post is a normal page object with a `blog` field (`name`,
+`blurb`) that the index lists. Posts are dated write-ups of a test: every figure
+is transcribed from the run's logs into one object at the top of the post, which
+the table, the chart and the prose all read from, so repeating a test means
+replacing that object. The footer links `/blog`; the `/how-to` hub and the page a
+post belongs to link the post. A post's images live in `public/screens/` like every
+other screenshot, and a page object can set `image` (a path under `public/`,
+1200x630) to get its own social preview in place of the site's `og-image.png`.
 
 Pricing has its own static page, `/pricing` (`seo/pricing-page.js`, every number
 from `data.js`); every "pricing" link on the site points there, and the homepage
@@ -92,7 +109,8 @@ jump, and every logo on the site must reach the landing.
 - Pages: `seo/tools.js` (hub, 3 tools and `/tools/tiktok-transcript-generator`,
   which mounts the transcript widget with `data-platform="tiktok"`; the widget
   picks the endpoint from the pasted link) and `seo/autopilot-pages.js`
-  (`/auto-clip`, `/youtube-automation`). A tool page carries `tool: {entry, html}`:
+  (`/youtube-automation`; `/auto-clip` 301s to the Autopilot section of
+  `/platforms/youtube`). A tool page carries `tool: {entry, html}`:
   the form is in the static HTML, the behaviour is a Vite entry in
   `dashboard/tools/*.js` (`vite.config.js` rollupOptions.input) that
   `vite-plugin-seo.js` looks up by name in the bundle. The 9:16 converter runs

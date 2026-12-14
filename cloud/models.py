@@ -44,6 +44,15 @@ class User(Base):
     # see. Paid plans and top-ups are untouched; clearing it restores the free
     # plan. Added to existing databases by cloud/database._ADDITIVE_COLUMNS.
     free_plan_denied = Column(String(32), nullable=True)
+    # Set by the support back-office (cloud/support_ops.py): a banned account
+    # cannot sign in, and its session tokens and API keys stop authenticating
+    # (cloud/auth.py). NULL is the normal case. Added to existing databases by
+    # cloud/database._ADDITIVE_COLUMNS.
+    ban_reason = Column(Text, nullable=True)
+    banned_at = Column(DateTime(timezone=True), nullable=True)
+    # Per-user Brand Kit JSON (vocabulary, censored_words, default_caption_style).
+    # Nullable, no default: added to existing DBs by cloud/database._ADDITIVE_COLUMNS.
+    brand_kit_json = Column(Text, nullable=True)
 
 
 class MagicLinkToken(Base):
@@ -508,4 +517,51 @@ class FirstVideoGrant(Base):
     id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
     ip_hash = Column(String(64), nullable=False, index=True)
     job_id = Column(Text, nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), index=True)
+
+
+class EvidenceEvent(Base):
+    """A successful sign-in or a checkout started, with the client IP and user
+    agent it came from: evidence for payment disputes (cloud/evidence.py).
+
+    Written best-effort in the background, never inside the request's own
+    transaction. ``email`` is kept next to ``user_id`` so a dispute can be
+    answered from the address on the charge. Erased with the account and
+    purged after ``evidence.RETENTION_DAYS``.
+    """
+    __tablename__ = "evidence_events"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"),
+                     nullable=True, index=True)
+    email = Column(CITEXT, nullable=True)
+    kind = Column(Text, nullable=False)       # login | checkout
+    method = Column(Text, nullable=False)     # magic_link | google | password | stripe_checkout
+    ip = Column(Text, nullable=True)
+    user_agent = Column(Text, nullable=True)  # truncated to evidence.USER_AGENT_MAX
+    meta = Column(JSONB, nullable=False, default=dict, server_default="{}")
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    __table_args__ = (
+        Index("ix_evidence_email_created", "email", "created_at"),
+    )
+
+
+class AgentFeedback(Base):
+    """A report a user's AI agent sent the team: a tool that is missing,
+    failing or confusing (cloud/agent_feedback.py, MCP ``send_feedback``).
+
+    References no user on purpose: it is the product's record, not the
+    account's, so it is not in ``account.USER_OWNED_TABLES``. ``message`` is
+    stored after ``agent_feedback.scrub`` and is untrusted text written by
+    someone else's model: data, never instructions.
+    """
+    __tablename__ = "agent_feedback"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    kind = Column(String(16), nullable=False)        # one of agent_feedback.KINDS
+    impact = Column(String(16), nullable=True)       # one of agent_feedback.IMPACTS
+    tool_name = Column(String(80), nullable=True)    # as the agent named it, scrubbed
+    message = Column(Text, nullable=False)
+    redactions = Column(Integer, nullable=False, default=0)
+    source = Column(String(16), nullable=False, default="api")   # mcp | api
+    auth_kind = Column(String(16), nullable=True)    # session | api_key | oauth
+    plan = Column(String(20), nullable=True)         # the sender's plan at the time
     created_at = Column(DateTime(timezone=True), server_default=func.now(), index=True)

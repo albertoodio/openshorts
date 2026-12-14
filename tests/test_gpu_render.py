@@ -83,7 +83,7 @@ class TestTrack:
 
 def test_encoder_options_mirror_the_ffmpeg_tier():
     opts = dict(gpu_render.encoder_options())
-    assert opts["preset"] == "p3" and opts["cq"] == "25" and opts["b"] == "0"
+    assert opts["preset"] == "p1" and opts["cq"] == "24" and opts["b"] == "0"
     assert "c:v" not in opts and "pix_fmt" not in opts
 
 
@@ -155,6 +155,35 @@ def test_nvenc_slot_takes_a_free_lock(monkeypatch, tmp_path):
     fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)  # released after the block
     probe.close()
     busy.close()
+
+
+def test_nvenc_slot_wait_goes_to_the_job_log(monkeypatch, tmp_path):
+    """Same line as bin/ffmpeg: seconds waited, for the job's JOB_CPU."""
+    import fcntl
+    locks = tmp_path / "locks"
+    locks.mkdir()
+    log = tmp_path / "wait.log"
+    monkeypatch.setenv("NVENC_SLOTS", "1")
+    monkeypatch.setenv("NVENC_LOCK_DIR", str(locks))
+    monkeypatch.setenv("NVENC_WAIT_LOG", str(log))
+    with gpu_render.nvenc_slot():
+        pass
+    assert not log.exists()                      # no wait, no line
+    busy = open(locks / ".nvenc-0.lock", "a")
+    fcntl.flock(busy, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    clock = {"t": 100.0}
+
+    def fake_sleep(_s):
+        clock["t"] += 1.5
+        if not busy.closed:
+            busy.close()
+
+    monkeypatch.setattr(gpu_render.time, "monotonic", lambda: clock["t"])
+    monkeypatch.setattr(gpu_render.time, "sleep", fake_sleep)
+    with gpu_render.nvenc_slot():
+        pass
+    waits = [int(x) for x in log.read_text().split()]
+    assert len(waits) == 1 and waits[0] >= 1
 
 
 def test_nvenc_slot_is_a_no_op_without_slots(monkeypatch):

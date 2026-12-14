@@ -118,7 +118,7 @@ class TestOutcomeFromProcess:
 
 class TestSmallRules:
     def test_platforms_are_filtered_and_ordered(self):
-        assert ap.clean_platforms(["YouTube", "facebook", "tiktok"]) == ["tiktok", "youtube"]
+        assert ap.clean_platforms(["YouTube", "facebook", "tiktok", "x"]) == ["tiktok", "youtube", "facebook"]
         assert ap.clean_platforms(None) == []
 
     def test_only_paid_plans_are_eligible(self):
@@ -138,7 +138,199 @@ class TestSmallRules:
         assert ap.parse_ts(None) is None
 
 
+class TestASkipSaysWhy:
+    """A channel that only has Shorts gets every video skipped. "Skipped" with
+    a three-word badge read as Autopilot doing nothing (most runs so far ended
+    this way), so the API carries a sentence and says it once for the channel."""
+
+    def test_every_reason_the_code_gives_has_a_sentence(self):
+        import inspect
+        import re
+        src = inspect.getsource(ap)
+        given = set(re.findall(r'"reason": "([a-z_]+)"', src))
+        given |= set(re.findall(r'reason="([a-z_]+)"', src))
+        # Not shown to anyone: retried on a later tick, or answered as an error.
+        given -= {"busy", "server_error", "already_picked", "no_job_id"}
+        assert "youtube_short" in given and "private_video" in given
+        assert given <= set(ap.REASON_MESSAGES), given - set(ap.REASON_MESSAGES)
+
+    def test_a_short_is_explained_not_just_named(self):
+        text = ap.reason_message("youtube_short")
+        assert "already a YouTube Short" in text and "longer videos" in text
+        assert ap.reason_message(None) is None
+        assert ap.reason_message("http_418") is None     # no sentence: the page falls back
+
+    def test_the_run_a_page_lists_carries_the_sentence(self):
+        from types import SimpleNamespace
+        run = SimpleNamespace(
+            id="r1", video_id="v1", video_url="u", video_title="t", thumbnail_url=None,
+            published_at=None, trigger="manual", status="skipped", reason="youtube_short",
+            job_id=None, clips_count=None, posted_count=None, created_at=None)
+        view = ap._run_view(run)
+        assert view["reason"] == "youtube_short"
+        assert view["message"] == ap.REASON_MESSAGES["youtube_short"]
+        run.status, run.reason = "completed", None
+        assert ap._run_view(run)["message"] is None
+
+    def test_a_channel_of_only_shorts_is_told_once(self):
+        from types import SimpleNamespace as R
+        short = R(status="skipped", reason="youtube_short")
+        assert ap.only_shorts([short, short])
+        assert not ap.only_shorts([])
+        assert not ap.only_shorts([short, R(status="completed", reason=None)])
+        assert not ap.only_shorts([short, R(status="skipped", reason="out_of_minutes")])
+
+    def test_clip_it_on_a_short_answers_with_the_reason_in_words(self, monkeypatch):
+        import asyncio
+        from types import SimpleNamespace
+        from cloud import auth
+
+        user = SimpleNamespace(id="u-1", email="a@example.com", plan="creator", entitled=True)
+        updates = []
+
+        async def _user(_request):
+            return user
+
+        async def _none(*_a, **_k):
+            return None
+
+        async def _zero(*_a, **_k):
+            return 0
+
+        async def _profile(_uid):
+            return "os_profile"
+
+        async def _videos(_profile, limit=12, accounts=None):
+            return [{"id": "sh0rt", "source": "youtube",
+                     "permalink": "https://www.youtube.com/watch?v=sh0rt"}]
+
+        async def _claim(_uid, _video, _trigger):
+            return "run-1"
+
+        async def _false(_vid):
+            return False
+
+        async def _true(_vid):
+            return True
+
+        async def _update(run_id, **values):
+            updates.append((run_id, values))
+
+        class _Session:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_exc):
+                return False
+
+            def begin(self):
+                return self
+
+            async def execute(self, *_a, **_k):
+                return None
+
+        monkeypatch.setattr(auth, "get_current_user_required", _user)
+        monkeypatch.setattr(ap, "_get_settings", _none)
+        monkeypatch.setattr(ap, "_count_recent", _zero)
+        monkeypatch.setattr(ap, "_profile_for", _profile)
+        monkeypatch.setattr(ap, "fetch_all_videos", _videos)
+        monkeypatch.setattr(ap, "_claim", _claim)
+        monkeypatch.setattr(ap, "is_youtube_private", _false)
+        monkeypatch.setattr(ap, "is_youtube_short", _true)
+        monkeypatch.setattr(ap, "_update_run", _update)
+        monkeypatch.setattr(ap.database, "session", lambda: _Session())
+
+        answer = asyncio.run(ap.run_now(ap.ManualRun(video_id="sh0rt"), request=None))
+        assert answer == {"status": "skipped", "reason": "youtube_short", "job_id": None,
+                          "message": ap.REASON_MESSAGES["youtube_short"]}
+        assert updates == [("run-1", {"status": "skipped", "reason": "youtube_short"})]
+
+
 def test_connect_return_targets_are_a_closed_list():
     from cloud import social_profiles
     assert set(social_profiles.RETURN_TARGETS) == {"account", "autopilot"}
     assert all(v.startswith("/#") for v in social_profiles.RETURN_TARGETS.values())
+
+
+class TestTwitchSource:
+    def test_live_broadcasts_wait_for_a_later_tick(self):
+        baseline = NOW - timedelta(days=1)
+        live = dict(_video("twitch:1", 2), is_live=True)
+        done = _video("twitch:2", 3)
+        assert [v["id"] for v in ap.pick_new_videos([live, done], baseline, set(), NOW)] == ["twitch:2"]
+
+    def test_normalise_media_prefixes_twitch_ids_and_keeps_youtube(self):
+        tw = ap.normalise_media([{"id": "2290012345", "title": "GTA heist night",
+                                  "timestamp": "2026-11-20T01:00:00Z"}], "twitch")
+        assert tw[0]["id"] == "twitch:2290012345"
+        assert tw[0]["source_id"] == "2290012345"
+        assert tw[0]["permalink"] == "https://www.twitch.tv/videos/2290012345"
+        assert tw[0]["caption"] == "GTA heist night"
+        assert tw[0]["source"] == "twitch"
+        yt = ap.normalise_media([{"id": "abcDEF12345", "caption": "x"}, {"no": "id"}], "youtube")
+        assert [m["id"] for m in yt] == ["abcDEF12345"] and yt[0]["source"] == "youtube"
+
+    def test_video_url(self):
+        assert ap.video_url({"id": "twitch:9"}) == "https://www.twitch.tv/videos/9"
+        assert ap.video_url({"id": "abc"}) == "https://www.youtube.com/watch?v=abc"
+
+    def test_channel_sources_follow_the_flag(self, monkeypatch):
+        monkeypatch.delenv("AUTOPILOT_TWITCH", raising=False)
+        assert ap.channel_sources({}) == ["youtube"]
+        assert ap.channel_sources({"youtube": {}, "twitch": {}}) == ["youtube"]
+        assert ap.channel_sources({"twitch": {}}) == []
+        monkeypatch.setenv("AUTOPILOT_TWITCH", "1")
+        assert ap.channel_sources({"youtube": {}, "twitch": {}}) == ["youtube", "twitch"]
+        assert ap.channel_sources({"twitch": {}, "tiktok": {}}) == ["twitch"]
+
+    def test_connect_page_offers_twitch_only_with_the_flag(self, monkeypatch):
+        from cloud import social_profiles
+        monkeypatch.delenv("AUTOPILOT_TWITCH", raising=False)
+        assert "twitch" not in social_profiles.connect_platforms()
+        monkeypatch.setenv("AUTOPILOT_TWITCH", "1")
+        assert social_profiles.connect_platforms()[-1] == "twitch"
+
+    def test_connect_page_names_twitch_as_read_only_only_when_offered(self):
+        from cloud import social_profiles
+        without = social_profiles.connect_description(["tiktok", "instagram", "youtube"])
+        assert "Twitch" not in without
+        offered = social_profiles.connect_description(["tiktok", "instagram", "youtube", "twitch"])
+        assert offered.startswith(without)
+        assert "Twitch" in offered and "read-only" in offered
+        assert "—" not in offered
+
+    def test_connect_url_sends_the_description_matching_its_platforms(self, monkeypatch):
+        import asyncio
+        from cloud import social_profiles
+        sent = {}
+
+        class _Resp:
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return {"access_url": "https://connect.example/?token=t"}
+
+        class _Client:
+            def __init__(self, *a, **k):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def post(self, url, headers=None, json=None):
+                sent.update(json)
+                return _Resp()
+
+        monkeypatch.setattr(social_profiles.httpx, "AsyncClient", _Client)
+        monkeypatch.setenv("AUTOPILOT_TWITCH", "1")
+        asyncio.run(social_profiles.get_connect_url("os_x", "autopilot"))
+        assert sent["platforms"][-1] == "twitch"
+        assert "Twitch" in sent["connectDescription"]
+        monkeypatch.delenv("AUTOPILOT_TWITCH")
+        asyncio.run(social_profiles.get_connect_url("os_x", "autopilot"))
+        assert "twitch" not in sent["platforms"]
+        assert "Twitch" not in sent["connectDescription"]

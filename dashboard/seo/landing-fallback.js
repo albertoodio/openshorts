@@ -68,7 +68,7 @@ const FAQ = [
   [
     'Is OpenShorts really free?',
     'Self-hosting is free under the MIT licence, with no watermark and no cap; OpenShorts Cloud has a free plan (your first video up to 60 minutes, then 20 minutes a month, watermarked) and paid plans from $12/month.' +
-      ' Self-hosted costs you hardware and time: on a typical CPU an 8-minute video takes 5 to 8 minutes to process, and you supply your own Google Gemini key, whose free tier covers 1,500 requests a day. On OpenShorts Cloud an NVIDIA GPU clips that same video in about 50 seconds, the Gemini key is included, auto-posting to TikTok, Instagram and YouTube is already wired up, and your clips stay retrievable from any browser.',
+      ' Self-hosted costs you hardware and time: on a typical CPU an 8-minute video takes 5 to 8 minutes to process, and you supply your own Google Gemini key, whose free tier covers 1,500 requests a day. On OpenShorts Cloud an NVIDIA GPU clips that same video in about 50 seconds, the Gemini key is included, paid plans post every clip to TikTok, Instagram, YouTube, Facebook, LinkedIn, Threads and Bluesky for you and Autopilot clips each new video on your channel on its own, and your clips stay retrievable from any browser.',
   ],
   [
     'Do the clips have a watermark?',
@@ -80,7 +80,7 @@ const FAQ = [
   ],
   [
     'How many clips do I get from one video?',
-    'Between 3 and 15, each 15 to 60 seconds long. The AI scores every moment of the video and keeps the ones that hold up as standalone clips, so the number depends on the source, not on a fixed quota.',
+    'From 3 for a short video to 6 to 12 for half an hour, and more for a longer one: at least one clip for every five minutes, up to 60 per video. Each is 15 to 60 seconds long. The AI scores every moment of the video and keeps the ones that hold up as standalone clips, so the number depends on the source, not on a fixed quota.',
   ],
   [
     'Can I clip someone else\'s YouTube video?',
@@ -134,7 +134,6 @@ const WORKS_WITH = [
   ['/platforms/youtube', 'YouTube'],
   ['/platforms/twitch', 'Twitch'],
   ['/platforms/kick', 'Kick'],
-  ['/platforms/tiktok', 'TikTok'],
   ['/podcast-to-shorts', 'podcasts'],
 ]
 
@@ -144,7 +143,7 @@ const PLATFORMS = [
   ['TikTok &amp; Reels', 'The same clips, captioned and with a hook, sent to TikTok and Instagram Reels from the dashboard.',
     [['/platforms/tiktok', 'TikTok clip maker'], ['/platforms/instagram-reels', 'AI reel generator']]],
   ['Streams', 'Hours-long Twitch and Kick VODs clipped in parts, with the facecam kept and quiet gameplay still handled.',
-    [['/platforms/twitch', 'Twitch clip maker'], ['/platforms/kick', 'Kick clip maker'], ['/gta-5-clips', 'GTA 5 clips']]],
+    [['/platforms/twitch', 'Twitch clip maker'], ['/platforms/kick', 'Kick clip maker'], ['/gta-5-clips', 'GTA 5 clips'], ['/gta-6-clips', 'GTA 6 clips'], ['/wow-forever-clips', 'WoW Forever clips']]],
   ['Podcasts &amp; talks', 'Both podcast hosts kept in frame, only the sermon clipped out of a service, and a speaker who walks the stage tracked.',
     [['/podcast-to-shorts', 'Podcast clip maker'], ['/use-cases/sermons', 'Sermon clip maker'], ['/auto-reframe', 'Auto reframe']]],
 ]
@@ -176,9 +175,9 @@ ${NAV_SCRIPT}
   <h1 style="${S.h1}">Free AI clip maker: long video in, viral shorts out</h1>
   <p style="${S.p};max-width:44rem;font-size:1.05rem">Paste a YouTube link or upload a podcast, stream or interview. The AI picks the 3 to 15 moments worth posting, reframes them to 9:16 around the people talking, and burns in the captions, ready for TikTok, Reels and Shorts in minutes. Prefer to run it yourself? It is <a href="/free-ai-clip-generator" style="${S.a}">free and open source</a>. Claude, ChatGPT and n8n can drive it too, over <a href="/mcp" style="${S.a}">MCP</a>.</p>
   ${HERO_FORM}
-  <p style="${S.muted};max-width:44rem">20,000+ accounts created &middot; 13,800+ videos clipped &middot; 3,100+ hours of video processed &middot; 6.1k GitHub stars.</p>
-  <p style="${S.muted};max-width:44rem"><strong style="color:oklch(75% 0.11 150)">No credit card required.</strong> Your first video is free up to 60 minutes, then 20 free minutes every month. Paid plans from $12/month without a watermark. Prefer to run it yourself? <a style="${S.a}" href="https://github.com/mutonby/openshorts" rel="noopener">Self-host free on GitHub</a>.</p>
-  <p style="${S.muted};max-width:44rem">Works with links from ${WORKS_WITH.map(link).join(' &middot; ')}.</p>
+  <p style="${S.muted};max-width:44rem">238,000+ accounts created &middot; 86,500+ videos clipped &middot; 23,900+ hours of video processed &middot; 9.9k GitHub stars.</p>
+  <p style="${S.muted};max-width:44rem"><strong style="color:oklch(75% 0.11 150)">No credit card required.</strong> Your first video is free up to 60 minutes, then 20 free minutes every month, and each video gives its 2 to 4 best clips. Paid plans from $12/month without a watermark and with every clip of the video. Prefer to run it yourself? <a style="${S.a}" href="https://github.com/mutonby/openshorts" rel="noopener">Self-host free on GitHub</a>.</p>
+  <p style="${S.muted};max-width:44rem">Paste a link to your video on ${WORKS_WITH.map(link).join(' &middot; ')}.</p>
 </div></section>
 
 <section id="platforms" style="${S.section}"><div style="${S.wrap}">
@@ -196,6 +195,7 @@ ${NAV_SCRIPT}
 
 <section id="pricing" style="${S.section}"><div style="${S.wrap}">
   <h2 style="${S.h2}">Free plan vs paid: what you actually get</h2>
+  <p style="${S.muted};max-width:48rem">Your first video is free, up to 60 minutes. Then 20 free minutes a month, no credit card. Cancel anytime. Want a free AI clipping tool (no watermark)? Self-host it free under MIT, with no watermark and no cap, or go paid from $12/month on Cloud.</p>
   <div style="${S.grid};max-width:56rem">
     ${card('OpenShorts self-hosted &middot; $0', EDITIONS.selfHosted.summary)}
     ${card('OpenShorts Cloud &middot; free tier, then from $12/month', EDITIONS.cloud.summary)}
@@ -203,7 +203,7 @@ ${NAV_SCRIPT}
 </div></section>
 
 <section id="features" style="${S.section}"><div style="${S.wrap}">
-  <h2 style="${S.h2}">AI clipping that finds the moments worth posting</h2>
+  <h2 style="${S.h2}">AI clip generator that finds the moments worth posting</h2>
   <div style="${S.grid}">${FEATURES.map(([t, b]) => card(t, b)).join('')}</div>
 </div></section>
 
@@ -216,8 +216,9 @@ ${NAV_SCRIPT}
 
 <section id="comparison" style="${S.section}"><div style="${S.wrap}">
   <h2 style="${S.h2}">OpenShorts vs Opus Clip, Klap and Vizard</h2>
-  <p style="${S.muted};max-width:48rem">Entry pricing checked 5 October 2026. OpenShorts is $0 self-hosted or $12/month hosted without a watermark, billed monthly. 2short.ai starts at $9.90/month, Submagic at $12, Klap at $14 and Vizard at $14.50 a month on yearly billing, Opus Clip at $15/month and Quso (formerly Vidyo.ai) at $19/month yearly. OpenShorts is the only open source and self-hostable option.</p>
+  <p style="${S.muted};max-width:48rem">Entry pricing checked 5 October 2026. OpenShorts is $0 self-hosted or $12/month hosted without a watermark, billed monthly. 2short.ai starts at $9.90/month, Submagic at $12, Klap at $14.50 and Vizard at $14.50 a month on yearly billing, Opus Clip at $15/month and Quso (formerly Vidyo.ai) at $19/month yearly. OpenShorts is the only open source and self-hostable option.</p>
   <h3 style="${S.h3};margin-top:1.5rem">Switching from another tool?</h3>
+  <p style="${S.muted};max-width:48rem">Leaving Opus Clip? The <a style="${S.a}" href="/alternatives/opus-clip">Opus Clip alternative</a> page compares the two plan by plan, with the free self-hosted route.</p>
   <p style="${S.muted}">${SWITCHING.map(link).join(' &middot; ')}</p>
   <p style="${S.muted}">
     <a style="${S.a}" href="/alternatives/opus-clip">Opus Clip alternative</a> &middot;
@@ -229,7 +230,7 @@ ${NAV_SCRIPT}
     <a style="${S.a}" href="/youtube-transcript-generator">YouTube transcript generator</a> &middot;
     <a style="${S.a}" href="/youtube-tag-generator">YouTube tag generator</a> &middot;
     <a style="${S.a}" href="/video-aspect-ratio-converter">Video to 9:16 converter</a> &middot;
-    <a style="${S.a}" href="/auto-clip">Auto clip</a> &middot;
+    <a style="${S.a}" href="/platforms/youtube#autopilot">Auto clip</a> &middot;
     <a style="${S.a}" href="/youtube-automation">YouTube automation</a> &middot;
     <a style="${S.a}" href="/platforms">All platforms</a> &middot;
     <a style="${S.a}" href="/use-cases">Use cases</a> &middot;
@@ -244,7 +245,7 @@ ${NAV_SCRIPT}
     <a style="${S.a}" href="/use-cases/sermons">Sermon clip maker</a> &middot;
     <a style="${S.a}" href="/how-to/clip-a-youtube-video">How to clip a YouTube video</a> &middot;
     <a style="${S.a}" href="/pricing">Pricing</a> &middot;
-    <a style="${S.a}" href="/open-source-video-clipper">Open source video clipper</a> &middot;
+    <a style="${S.a}" href="/self-hosted-ai-clip-maker#open-source-video-clipper">Open source video clipper</a> &middot;
     <a style="${S.a}" href="/self-hosted-ai-clip-maker">Self-hosted AI clip maker</a> &middot;
     <a style="${S.a}" href="/open-source-ai-video-generator">Open source AI video generator</a> &middot;
     <a style="${S.a}" href="/podcast-to-shorts">Podcast clips</a> &middot;
@@ -256,11 +257,9 @@ ${NAV_SCRIPT}
     <a style="${S.a}" href="/opus-clip-pricing">Opus Clip pricing</a> &middot;
     <a style="${S.a}" href="/opus-ai">Opus AI</a> &middot;
     <a style="${S.a}" href="/vizard-ai">Vizard AI</a> &middot;
-    <a style="${S.a}" href="/vizard-ai-video-to-text">Vizard AI video to text</a> &middot;
     <a style="${S.a}" href="/alternatives/vidyo-ai">Vidyo.ai (Quso) alternative</a> &middot;
     <a style="${S.a}" href="/alternatives/2short">2short AI alternative</a> &middot;
     <a style="${S.a}" href="/alternatives/sendshort">SendShort alternative</a> &middot;
-    <a style="${S.a}" href="/submagic-reviews">Submagic review</a> &middot;
     <a style="${S.a}" href="/mcp">MCP server &amp; API</a> &middot;
     <a style="${S.a}" href="/automate-shorts-api">Automate shorts via API</a> &middot;
     <a style="${S.a}" href="/n8n-youtube-shorts-automation">n8n template: channel on autopilot</a>
