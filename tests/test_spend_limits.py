@@ -17,6 +17,7 @@ Each block pins one rule at the function or HTTP surface:
 import asyncio
 import io
 import os
+import shutil
 from types import SimpleNamespace
 
 import httpx
@@ -211,8 +212,11 @@ def test_too_big_thumbnail_upload_swept_mid_write_is_still_a_413(dirs, monkeypat
 
         async def read(self, n):
             if len(chunks) == 1:  # the sweep runs between two chunks
+                # Thumbnail Studio keeps a session's files in thumb_<id>/, and
+                # its retention removes that whole directory.
                 for name in os.listdir(dirs.up):
-                    os.remove(dirs.up / name)
+                    path = dirs.up / name
+                    shutil.rmtree(path) if path.is_dir() else os.remove(path)
             return chunks.pop(0) if chunks else b""
 
     with pytest.raises(HTTPException) as e:

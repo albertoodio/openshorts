@@ -4,6 +4,7 @@ The app handlers are compiled from their real AST without decorators so these
 checks do not boot ML models, read dotenv or create application runtime dirs.
 """
 import ast
+import glob
 import asyncio
 import concurrent.futures
 import __future__
@@ -19,6 +20,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
+import social_platforms
 from social_post_store import SocialPostStore
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -65,6 +67,17 @@ def real_handlers(path):
         "OUTPUT_DIR": str(path / "output"),
         "jobs": {"job": {"result": {"clips": [{"video_url": "/videos/job/clip.mp4", "title": "Synthetic"}]}}},
         "httpx": SimpleNamespace(AsyncClient=Mock(return_value=context)),
+        # Helpers the handlers gained from upstream (platform checks, free-post
+        # allowance, retries, Upload-Post client): offline stand-ins.
+        "glob": glob, "_checked_platforms": list,
+        "_claim_free_post": AsyncMock(return_value=(None, None)),
+        "_give_back_free_post": AsyncMock(),
+        "_canonical_clip_file": Mock(side_effect=AssertionError("clip fixture exists")),
+        "_parse_upload_post_error": Mock(return_value=(502, "synthetic provider error")),
+        "_SOCIAL_POST_RETRY_STATUSES": (502, 503, 504), "_SOCIAL_POST_RETRY_DELAY": 0,
+        "social_platforms": SimpleNamespace(
+            upload_fields=social_platforms.upload_fields, label=social_platforms.label,
+            upload_post_client=Mock(return_value=context)),
     }
     exec(compile(ast.Module(body=body, type_ignores=[]), "real_app_handlers", "exec", flags=__future__.annotations.compiler_flag), ns)
     req = SimpleNamespace(job_id="job", clip_index=0, api_key=None, user_id="synthetic-profile", platforms=["youtube"], title=None, description=None, scheduled_date=None, timezone="UTC")

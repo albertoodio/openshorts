@@ -95,13 +95,16 @@ class TestOwnerMarker:
 
 
 class TestThumbnailSessionIds:
-    def test_manual_title_with_a_traversal_id_gets_a_fresh_session(self, cloud):
+    def test_manual_title_with_a_traversal_id_is_refused(self, cloud):
+        # This fork validates thumbnail session ids up front on every endpoint
+        # (security_utils.validate_thumbnail_session_id), so a path-shaped id is
+        # a 400 rather than a fresh server-minted id; either way the victim's
+        # directory and owner marker stay untouched.
         job_id, job_dir = _victim_job(cloud)
         resp = _call("post", "/api/thumbnail/titles", headers=_auth(ATTACKER),
                      json={"title": "x", "session_id": f"../{job_id}"})
-        assert resp.status_code == 200
-        new_id = resp.json()["session_id"]
-        assert app_module._is_uuid_id(new_id) and new_id != f"../{job_id}"
+        assert resp.status_code == 400
+        assert f"../{job_id}" not in app_module.thumbnail_sessions
         assert (job_dir / ".owner").read_text() == OWNER
 
     def test_manual_title_with_a_client_uuid_still_works(self, cloud):
