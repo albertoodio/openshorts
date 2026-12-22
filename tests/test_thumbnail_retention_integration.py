@@ -3,6 +3,8 @@ import asyncio
 from io import BytesIO
 from pathlib import Path
 import threading
+import subprocess
+import shutil
 import time
 
 import pytest
@@ -30,13 +32,18 @@ def storage(tmp_path, monkeypatch):
     return thumbs, uploads
 
 
-def test_new_uploads_and_references_share_session_retention(storage):
+@pytest.mark.skipif(not (shutil.which("ffmpeg") and shutil.which("ffprobe")), reason="needs ffmpeg")
+def test_new_uploads_and_references_share_session_retention(storage, tmp_path):
     thumbs, uploads = storage
-    upload = UploadFile(file=BytesIO(b"synthetic video"), filename="../../video.mp4")
+    clip = tmp_path / "clip.mp4"
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i",
+                    "testsrc=size=160x120:rate=10:duration=1", str(clip)], check=True)
+    upload = UploadFile(file=BytesIO(clip.read_bytes()), filename="../../video.mp4")
     with app._thumbnail_lease("session-1"):
         path, minutes = asyncio.run(app._save_thumbnail_upload(upload, "session-1"))
     assert Path(path) == uploads / "thumb_session-1/source_video.mp4"
     assert minutes is None
+    assert [p.name for p in (uploads / "thumb_session-1").iterdir()] == ["source_video.mp4"]
     (thumbs / "session-1").mkdir()
     (thumbs / "session-1/image.jpg").write_bytes(b"image")
     (uploads / "thumb_session-1/face.jpg").write_bytes(b"reference")

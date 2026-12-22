@@ -433,8 +433,14 @@ for _tool in TOOLS:
 # --------------------------------------------------------------------------- #
 def _client(request: Request) -> httpx.AsyncClient:
     headers = {k: v for k, v in request.headers.items() if k.lower() in _FORWARD_HEADERS}
+    # The in-process call would otherwise arrive from 127.0.0.1: every MCP
+    # user would share one address for the per-network rules (first video,
+    # queue lane, the rights declaration's record).
+    peer = getattr(request, "client", None)
+    caller = (peer.host, peer.port or 0) if peer else ("127.0.0.1", 0)
     return httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=request.app, raise_app_exceptions=False),
+        transport=httpx.ASGITransport(app=request.app, raise_app_exceptions=False,
+                                      client=caller),
         base_url="http://openshorts.internal",
         headers=headers,
         timeout=300.0,
@@ -500,7 +506,7 @@ async def _tool_create_upload(client, args):
 
 async def _job_call(client, method, path, job_id, **kw):
     # Cloud jobs leave local disk an hour after they finish (their clips live
-    # on in R2), so an agent coming back later gets 404 "Job not found". Bring
+    # on in R2), so an agent coming back later gets a 404. Bring
     # the project back the way the dashboard reopens one, then retry once.
     send = getattr(client, method.lower())
     resp = await send(path, **kw)
@@ -831,13 +837,13 @@ async def mcp_endpoint(request: Request):
         # this header and run the login flow themselves; everyone else gets the
         # API-key hint in the body.
         from cloud import mcp_oauth
-        u = request.base_url
         return JSONResponse(
             {"error": "Authentication required. Connect with OAuth (claude.ai, ChatGPT) "
                       "or pass an OpenShorts API key: Authorization: Bearer osk_... "
                       "(create one in the dashboard)."},
             status_code=401,
-            headers={"WWW-Authenticate": mcp_oauth.www_authenticate(f"{u.scheme}://{u.netloc}")},
+            headers={"WWW-Authenticate": mcp_oauth.www_authenticate(mcp_oauth.base_url(request)),
+                     "Cache-Control": "no-store"},
         )
     try:
         msg = json.loads(await request.body())

@@ -5,6 +5,7 @@ import asyncio
 import glob
 import os
 import re
+import uuid
 from datetime import timedelta
 
 from fastapi import APIRouter, HTTPException, Request
@@ -126,12 +127,14 @@ def register_clean_render(fn):
     _clean_render = fn
 
 
-async def _head_with_retry(clean_key: str):
-    """Fetch R2 object size with one retry on transient network/R2 errors."""
+async def _find_with_retry(user_id, job_id, name):
+    """``((key, size) or None, error)`` of a job's file in R2, with one retry
+    on transient network/R2 errors. It looks in the job's private folder and
+    then at the top of the job, where files written before 17-dec-2026 are."""
     last_err = None
     for attempt in range(2):
         try:
-            return await asyncio.to_thread(storage.object_size, clean_key), None
+            return await asyncio.to_thread(storage.find_job_file, user_id, job_id, name), None
         except Exception as e:
             last_err = e
             if attempt == 0:
@@ -139,26 +142,33 @@ async def _head_with_retry(clean_key: str):
     return None, last_err
 
 
-async def _clean_size(user_id, proj, clean):
-    """Size of ``clean`` in R2, encoding it from its recipe first if it is
-    not there (a free clip from CLEAN_LAZY); None when it cannot be had."""
-    clean_key = storage.job_key(user_id, proj.job_id, clean)
-    size, err = await _head_with_retry(clean_key)
+async def _clean_object(user_id, proj, clean):
+    """``(key, size)`` of ``clean`` in R2, encoding it from its recipe first
+    if it is not there (a free clip from CLEAN_LAZY); None when it cannot be
+    had."""
+    label = f"{proj.job_id}/{clean}"
+    found, err = await _find_with_retry(user_id, proj.job_id, clean)
     if err is not None:
-        print(f"⚠️  R2 head failed after retry for {clean_key}: {err}")
+        print(f"⚠️  R2 head failed after retry for {label}: {err}")
         return None
-    if size is None and _clean_render is not None:
+    if found is None and _clean_render is not None:
         try:
             rendered = await _clean_render(user_id, proj, clean)
         except Exception as e:
-            print(f"⚠️  Clean twin render failed for {clean_key}: {e}")
+            print(f"⚠️  Clean twin render failed for {label}: {e}")
             return None
         if rendered:
-            size, err = await _head_with_retry(clean_key)
+            found, err = await _find_with_retry(user_id, proj.job_id, clean)
             if err is not None:
-                print(f"⚠️  R2 head failed after clean render for {clean_key}: {err}")
+                print(f"⚠️  R2 head failed after clean render for {label}: {err}")
                 return None
-    return size
+    return found
+
+
+async def _clean_size(user_id, proj, clean):
+    """Size of ``clean`` in R2 (see ``_clean_object``), or None."""
+    found = await _clean_object(user_id, proj, clean)
+    return found[1] if found else None
 
 
 async def unmark_user_library(user_id, job_id=None) -> int:
@@ -192,12 +202,11 @@ async def unmark_user_library(user_id, job_id=None) -> int:
         applied = []
         skipped = []
         for index, wm_name, clean in changes:
-            size = await _clean_size(user_id, proj, clean)
-            if size is None:
+            found = await _clean_object(user_id, proj, clean)
+            if found is None:
                 skipped.append((index, clean))
                 continue
-            applied.append((index, wm_name, clean,
-                            storage.job_key(user_id, proj.job_id, clean), size))
+            applied.append((index, wm_name, clean, found[0], found[1]))
         if skipped:
             print(f"⚠️  Unmark skipped {len(skipped)} clip(s) in {proj.job_id} for {user_id}: "
                   f"clean twin unavailable ({', '.join(c for _, c in skipped)})")
@@ -437,9 +446,10 @@ async def archive_clip_edit(user_id, job_id, clip_index, output_dir, new_filenam
                     clips_state.append(entry)
                 prev = entry.get("server_file")
                 superseded = [
-                    storage.job_key(user_id, job_id, name) for name in
+                    key for name in
                     _superseded_names(prev, entry.get("original_file"), new_filename,
-                                      base_name, clip_index)]
+                                      base_name, clip_index)
+                    for key in storage.job_file_keys(user_id, job_id, name)]
                 entry["server_file"] = new_filename
                 state["clips"] = clips_state
                 proj.state = state
@@ -484,6 +494,14 @@ async def list_projects(request: Request):
     } for p in projs]}
 
 
+def _drops_the_mark(entry, new_name) -> bool:
+    """True when ``new_name`` would turn a clip that is served watermarked
+    into one that is not."""
+    marked = any(watermarked.is_marked(entry.get(k) or "")
+                 for k in ("server_file", "original_file"))
+    return marked and not watermarked.is_marked(new_name)
+
+
 @router.put("/api/projects/{job_id}/state")
 async def save_project_state(job_id: str, request: Request):
     """Persist the browser-only edit state of a project's clips.
@@ -518,7 +536,13 @@ async def save_project_state(job_id: str, request: Request):
                     by_index[idx] = entry
                 entry["active_layers"] = c.get("active_layers")
                 if c.get("server_file"):
-                    entry["server_file"] = os.path.basename(str(c["server_file"]))
+                    name = os.path.basename(str(c["server_file"]))
+                    # The browser reports which file it shows; it does not get
+                    # to say the clip lost its mark. Only unmark_user_library
+                    # moves a marked clip to its clean twin: a restore reads
+                    # this state to decide whether the job is still marked.
+                    if not _drops_the_mark(entry, name):
+                        entry["server_file"] = name
             state["clips"] = clips_state
             proj.state = state
     return {"success": True}
@@ -700,6 +724,10 @@ async def warn_free_expiring():
             user = await s.get(User, user_id)
         if not user or not user.email or getattr(user, "marketing_opt_out", False):
             continue
+        # Their clips expire like anyone's, but a temp-mail inbox only bounces.
+        from .email_policy import is_disposable
+        if is_disposable(user.email):
+            continue
         # Record the warning BEFORE sending. A duplicate email is the failure we
         # are fixing; a warning row for a mail that then failed to send only
         # costs that user one notice, which is the cheaper way to be wrong.
@@ -718,6 +746,171 @@ async def warn_free_expiring():
             print(f"⚠️  Expiry warning failed for {user_id}: {e}")
 
 
+UNMARK_RETRY_EVERY_SECONDS = 24 * 3600
+_last_unmark_retry = 0.0
+
+
+async def retry_paid_unmarks(force=False) -> int:
+    """Finish the unmark of every live plan whose library still serves ``wm_``.
+
+    The upgrade unmarks once, and a clip whose clean twin could not be had at
+    that moment (an encode that failed, storage that did not answer) kept its
+    mark for good. Once a day: ``unmark_user_library`` again for those
+    accounts, then a history row still on a ``wm_`` file while its project
+    clip already serves a clean file in storage follows the project. Returns
+    the number of history rows that no longer point at a marked file.
+    """
+    global _last_unmark_retry
+    import time
+    if not settings.r2_configured:
+        return 0
+    started = time.time()
+    if not force and started - _last_unmark_retry < UNMARK_RETRY_EVERY_SECONDS:
+        return 0
+    fixed = 0
+    try:
+        async with database.session() as s:
+            rows = (await s.execute(
+                select(UserVideo.user_id, UserVideo.r2_key)
+                .join(Subscription, Subscription.user_id == UserVideo.user_id)
+                .where(Subscription.status.in_(("active", "trialing")))
+            )).all()
+        owners = sorted({u for u, key in rows
+                         if watermarked.is_marked((key or "").rsplit("/", 1)[-1])}, key=str)
+        for user_id in owners:
+            try:
+                fixed += await unmark_user_library(user_id)
+                fixed += await _follow_project(user_id)
+            except Exception as e:
+                print(f"⚠️  Unmark retry failed for {user_id}: {e}")
+        if fixed:
+            print(f"🏷️  Unmark retry: {fixed} clip(s) of {len(owners)} paying account(s) now clean.")
+        _last_unmark_retry = started
+        return fixed
+    except Exception as e:
+        print(f"⚠️  Unmark retry sweep failed: {e}")
+        return 0
+
+
+async def _follow_project(user_id) -> int:
+    """History rows of ``user_id`` on a ``wm_`` file whose project clip serves
+    an unmarked file that storage holds: point them at that file (a partial
+    unmark that moved the project and not the row)."""
+    async with database.session() as s:
+        videos_ = [v for v in (await s.execute(
+            select(UserVideo).where(UserVideo.user_id == user_id))).scalars()
+            if watermarked.is_marked((v.r2_key or "").rsplit("/", 1)[-1])]
+        states = {p.job_id: p.state for p in (await s.execute(
+            select(Project).where(Project.user_id == user_id,
+                                  Project.job_id.in_({v.job_id for v in videos_}))
+        )).scalars()} if videos_ else {}
+    moved = []
+    for v in videos_:
+        clip = next((c for c in (states.get(v.job_id) or {}).get("clips", [])
+                     if c.get("index") == v.clip_index), None)
+        served = (clip or {}).get("server_file") or ""
+        if not served or watermarked.is_marked(served) or "/" in served:
+            continue
+        found, err = await _find_with_retry(user_id, v.job_id, served)
+        if err is not None or found is None:
+            continue
+        moved.append((v.id, v.r2_key, found[0], found[1], v.job_id))
+    if not moved:
+        return 0
+    async with database.session() as s:
+        async with s.begin():
+            for vid_id, _old, key, size, _job in moved:
+                row = await s.get(UserVideo, vid_id)
+                if row is not None:
+                    row.r2_key, row.size_bytes = key, size
+    # The marked object stays: the project may still name it (an edit's
+    # "back to the original"), and the job's folder goes with the library.
+    for job in {m[4] for m in moved}:
+        media_redirect.forget(job)
+    return len(moved)
+
+
+ORPHAN_SWEEP_EVERY_SECONDS = 24 * 3600
+_last_orphan_sweep = 0.0
+
+
+def _job_prefixes(cutoff):
+    """``{(user_id, job_id): newest}`` for every job folder in the bucket whose
+    newest object is older than ``cutoff``."""
+    newest = {}
+    for key, modified, _size in storage.iter_objects("users/"):
+        parts = key.split("/")
+        if len(parts) < 4 or not parts[1] or not parts[2]:
+            continue
+        k = (parts[1], parts[2])
+        if modified is not None and (k not in newest or modified > newest[k]):
+            newest[k] = modified
+    return {k: m for k, m in newest.items() if m < cutoff}
+
+
+async def purge_orphan_jobs(now=None, force=False) -> int:
+    """Delete job folders in the bucket that no row points at any more.
+
+    The free sweep works from ``user_videos`` and ``projects``: a job archived
+    without a project row, or whose rows went while its folder stayed, was
+    never deleted again, clean twins and transcript included. A folder is
+    removed only when nothing of it changed for the free retention plus the
+    plan's grace, no row names the job, and its owner is gone or is on the
+    free expiry outside a plan's grace. Paid accounts' folders are left alone.
+    Self-throttled to once a day; returns the count of folders deleted.
+    """
+    global _last_orphan_sweep
+    import time
+    from datetime import datetime, timezone
+    if not settings.r2_configured:
+        return 0
+    started = time.time()
+    if not force and started - _last_orphan_sweep < ORPHAN_SWEEP_EVERY_SECONDS:
+        return 0
+    now = now or datetime.now(timezone.utc)
+    cutoff = now - timedelta(days=FREE_CLIP_RETENTION_DAYS + VIDEO_RETENTION_GRACE_DAYS)
+    try:
+        stale = await asyncio.to_thread(_job_prefixes, cutoff)
+        if not stale:
+            _last_orphan_sweep = started
+            return 0
+        async with database.session() as s:
+            named = set()
+            for model in (Project, UserVideo):
+                rows = await s.execute(select(model.user_id, model.job_id))
+                named.update((str(u), str(j)) for u, j in rows.all())
+            users = {str(u) for u in (await s.execute(select(User.id))).scalars()}
+        orphans = [k for k in stale if k not in named]
+        deleted = 0
+        verdict = {}
+        for user_id, job_id in orphans:
+            try:
+                uuid.UUID(user_id)
+            except ValueError:
+                continue
+            if user_id not in verdict:
+                if user_id not in users:
+                    verdict[user_id] = True
+                else:
+                    uid = uuid.UUID(user_id)
+                    async with database.session() as s:
+                        verdict[user_id] = (
+                            await metering.is_free_user(s, uid)
+                            and not await metering.in_paid_grace(
+                                s, uid, VIDEO_RETENTION_GRACE_DAYS))
+            if not verdict[user_id]:
+                continue
+            await asyncio.to_thread(storage.delete_prefix, f"users/{user_id}/{job_id}/")
+            deleted += 1
+        if deleted:
+            print(f"🗑️  Orphan sweep: deleted {deleted} job folder(s) no row named.")
+        _last_orphan_sweep = started
+        return deleted
+    except Exception as e:
+        print(f"⚠️  Orphan job sweep failed: {e}")
+        return 0
+
+
 _SWEEP_INTERVAL = 6 * 3600  # every 6 hours
 
 
@@ -728,6 +921,8 @@ async def _sweeper_loop():
             await warn_free_expiring()
             await purge_expired()
             await purge_free_expired()
+            await purge_orphan_jobs()
+            await retry_paid_unmarks()
             from .auth import purge_stale_magic_tokens
             await purge_stale_magic_tokens()
             from .account import purge_stale_deletion_records

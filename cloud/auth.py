@@ -61,8 +61,11 @@ def issue_jwt(user_id, email) -> str:
 
 
 def _decode_jwt(token: str) -> Optional[dict]:
+    # Every session this server issues carries an expiry: a token without one
+    # (or without a subject) was not made by issue_jwt and is refused.
     try:
-        return jwt.decode(token, settings.jwt_secret, algorithms=[JWT_ALGO])
+        return jwt.decode(token, settings.jwt_secret, algorithms=[JWT_ALGO],
+                          options={"require": ["exp", "sub"]})
     except Exception:
         return None
 
@@ -75,13 +78,16 @@ class CurrentUser:
     """
 
     def __init__(self, id, email, entitled=False, plan=None, upload_post_profile=None,
-                 watermark_free=False):
+                 watermark_free=False, scope=None):
         self.id = id
         self.email = email
         self.entitled = entitled
         self.plan = plan
         self.upload_post_profile = upload_post_profile
         self.watermark_free = watermark_free
+        # The scope of the API key that authenticated this request
+        # (cloud/scopes.py); None for a session or a hand-made key.
+        self.scope = scope
 
 
 SUSPENDED_DETAIL = "This account is suspended. Contact info@openshorts.app."
@@ -205,8 +211,11 @@ async def get_current_user_optional(request: Request) -> Optional[CurrentUser]:
                 "call this endpoint. Use the MCP tools, or create an API key in the "
                 "dashboard for full API access."))
         async with database.session() as session:
-            return await _refuse_banned(session, user_id,
-                                        await _load_current_user(session, user_id))
+            current = await _refuse_banned(session, user_id,
+                                           await _load_current_user(session, user_id))
+        if current is not None:
+            current.scope = scope
+        return current
 
     if not token:
         return None
@@ -339,6 +348,8 @@ async def request_magic_link(payload: MagicLinkRequest, request: Request):
         if verdict == email_policy.MX_NONE:
             raise HTTPException(status_code=400, detail=(
                 "That email domain can't receive mail. Please double-check the address."))
+        if await _domain_signups_full(email):
+            raise HTTPException(status_code=400, detail=disposable_msg)
     else:
         # The account keeps signing in, but eligibility for the free minutes
         # is re-checked: a temp-mail front whose MX joined disposable_mx.txt
@@ -349,6 +360,30 @@ async def request_magic_link(payload: MagicLinkRequest, request: Request):
     link = f"{settings.frontend_url}/#/auth/verify?ml={raw_token}"
     await send_magic_link_email(email, link)
     return {"ok": True}
+
+
+async def _domain_signups_full(email: str, now=None) -> bool:
+    """True when this address's domain already brought
+    ``email_policy.DOMAIN_SIGNUPS_PER_WEEK`` email accounts in the last 7 days
+    (email_policy explains the rule). Fails open: a count that cannot be made
+    never refuses a sign-up."""
+    if not email_policy.signup_velocity_applies(email):
+        return False
+    domain = email.rsplit("@", 1)[-1].strip().lower()
+    pattern = "%@" + domain.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    since = (now or _now()) - timedelta(days=7)
+    try:
+        async with database.session() as session:
+            count = (await session.execute(
+                select(func.count(User.id)).where(
+                    User.google_sub.is_(None),
+                    User.created_at >= since,
+                    User.email.like(pattern, escape="\\"))
+            )).scalar_one()
+    except Exception as e:
+        print(f"⚠️ sign-up domain count failed: {e}")
+        return False
+    return count >= email_policy.DOMAIN_SIGNUPS_PER_WEEK
 
 
 async def _deny_free_if_disposable_mx(email: str):
@@ -529,6 +564,31 @@ async def login_method(payload: LoginMethodRequest):
     return {"password": review_login_enabled() and _is_review_email(email)}
 
 
+# The one password in the product, so the one place a guess can be repeated.
+# Wrong attempts are counted per process (each API process keeps its own
+# count, so the real ceilings are these times the process count): a few per
+# address, and a ceiling for all addresses together that a distributed guess
+# runs into. While either is reached every attempt is refused, the right
+# password included, or the count would stop nobody.
+REVIEW_LOGIN_WINDOW_SECONDS = 15 * 60
+REVIEW_LOGIN_MAX_PER_ADDRESS = 5
+REVIEW_LOGIN_MAX_TOTAL = 60
+_review_failures: list = []     # (monotonic time, address)
+
+
+def _review_login_blocked(address, now=None) -> bool:
+    now = time.monotonic() if now is None else now
+    cutoff = now - REVIEW_LOGIN_WINDOW_SECONDS
+    _review_failures[:] = [f for f in _review_failures if f[0] > cutoff]
+    if len(_review_failures) >= REVIEW_LOGIN_MAX_TOTAL:
+        return True
+    return sum(1 for _t, a in _review_failures if a == address) >= REVIEW_LOGIN_MAX_PER_ADDRESS
+
+
+def _review_login_failed(address, now=None) -> None:
+    _review_failures.append((time.monotonic() if now is None else now, address))
+
+
 @router.post("/api/auth/review-login")
 async def review_login(payload: ReviewLoginRequest, request: Request = None):
     """Password sign-in for the single account named by REVIEW_LOGIN_EMAIL.
@@ -537,10 +597,15 @@ async def review_login(payload: ReviewLoginRequest, request: Request = None):
     cannot open a magic link sent to our test inbox. Only that existing account
     can sign in this way, and only while both env vars are set."""
     email = email_policy.normalize_email(payload.email)
+    address = request.client.host if request is not None and request.client else None
+    if review_login_enabled() and _review_login_blocked(address):
+        raise HTTPException(status_code=429, detail="Too many attempts. Try again later.")
     ok = (review_login_enabled()
           and _is_review_email(email)
           and hmac.compare_digest(payload.password.encode(), settings.review_login_password.encode()))
     if not ok:
+        if review_login_enabled():
+            _review_login_failed(address)
         raise HTTPException(status_code=401, detail="Wrong email or password.")
     async with database.session() as session:
         async with session.begin():

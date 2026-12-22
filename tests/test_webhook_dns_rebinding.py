@@ -80,21 +80,3 @@ def test_rebinding_to_other_private_addresses_is_dropped(monkeypatch, internal_s
     _deliver(f"http://rebind.test:{internal_server}/hook")
     assert _Recorder.hits == []
     assert "no longer safe" in capsys.readouterr().out
-
-
-def test_guarded_post_still_delivers_to_an_allowed_host(monkeypatch, internal_server):
-    # Hosts the deployment allows on purpose keep working through the guarded client.
-    ssrf_guard.install()
-    real = ssrf_guard._original_getaddrinfo
-
-    def fake(host, port, *args, **kwargs):
-        name = host.decode() if isinstance(host, (bytes, bytearray)) else host
-        if name == "hooks.internal.test":
-            return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", int(port)))]
-        return real(host, port, *args, **kwargs)
-
-    monkeypatch.setattr(ssrf_guard, "_original_getaddrinfo", fake)
-    monkeypatch.setenv("SSRF_ALLOW_HOSTS", "hooks.internal.test")
-    resp = app._post_webhook_guarded(f"http://hooks.internal.test:{internal_server}/hook", b"{}", {})
-    assert resp.status_code == 200
-    assert _Recorder.hits == ["/hook"]

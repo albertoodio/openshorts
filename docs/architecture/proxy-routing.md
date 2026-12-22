@@ -172,7 +172,21 @@ outright.
   account with `YT_ACCOUNT_REST_STRIKES` (3) such answers in a row rests
   `YT_ACCOUNT_REST_SECONDS` (900) while the others carry the load; with every
   account resting, the one closest to waking is used, never none. The session
-  watcher (`cloud/alerts.py`) only checks the first account.
+  watcher (`cloud/alerts.py`) probes the first account; the others are
+  reported from what the jobs saw (below).
+- **An account YouTube signed out.** When Google rotates a session, yt-dlp
+  only warns ("cookies are no longer valid") and every request with those
+  cookies goes out anonymous: the statics answer "Sign in to confirm you're
+  not a bot" and the video failed on every route while the other accounts
+  worked. yt-dlp writes the jar back to the cookie file when it closes, and
+  YouTube clears `LOGIN_INFO` from it (the same test yt-dlp's warning uses):
+  `Session.signed_out()` sees that after a request, sets the account aside for
+  every process until its cookies change (`.yt-account-signed-out-N` holds a
+  fingerprint of the cookies it was judged on, so a redeploy with a fresh
+  export brings it back), and `Session.move_on()` gives the video to an
+  account it has not tried. The probe and the download both do it. The
+  watcher alerts once per account ("YouTube account N signed out"); with
+  every account signed out, downloads run without cookies.
 - **Age-restricted videos.** YouTube opens them only to an age-verified
   account ("Sorry, this content is age-restricted ... provide more info so we
   can be sure you're an adult"; anonymous: "Sign in to confirm your age").
@@ -251,6 +265,30 @@ exits 0, so the attempt used to "succeed" with the first minutes only.
   pile up, every slot waits on one, and paid jobs queue behind them. `0`
   turns a limit off. An ffmpeg that ignores the interrupt is killed and the
   attempt fails like any other.
+
+
+## Links of other sites (`generic_source.py`)
+
+A link that is not YouTube (a direct file, a page the generic extractor
+reads, Vimeo, Twitch..) is fetched by yt-dlp's own downloaders only
+(`ssrf_guard.native_fetch_only`, `external_downloader: native`): a download
+handed to ffmpeg resolves names, follows redirects and reads playlists where
+the connect-time guard cannot see. So it is never ranged; a stream only
+ffmpeg could read (a live HLS, rtmp) is refused, and the user is told to
+upload the file.
+- With a cap on the minutes (`SOURCE_CAP_MINUTES`, `MAX_SOURCE_MINUTES`, an
+  in-API `cap_minutes`) the fetch stops at a byte budget,
+  `GENERIC_SOURCE_MBPS` (40) times those seconds (`generic_byte_budget`), or,
+  for a muxed stream in fragments of known length, once it holds those
+  seconds. The part that came in is remuxed locally and cut to the cap
+  (`keep_capped_part`); one that does not play on its own (an mp4 whose index
+  comes at the end) is refused.
+- Whatever such a link brought in is opened only as a plain media container
+  (`ssrf_guard.assert_plain_media_file`, no network) before anything else
+  reads it: a playlist or manifest dressed as a video is refused unread.
+- Of the infrastructure the guard lets through, such a fetch reaches only its
+  own route's proxy (`ssrf_guard.exempt_only`), never the PO-token provider.
+  Everywhere, a configured host is let through on its own port only.
 
 
 ## Download cache (`source_cache.py`)
