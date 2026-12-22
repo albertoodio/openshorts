@@ -27,6 +27,22 @@ was really fetched:
   billable minutes before the commit (bought minutes back first, then the
   plan's). It only ever lowers, and does nothing when no source is on disk.
 
+A local file's length (`metering.probe_file_minutes`, the shortfall check
+above, `main.cap_source_duration`) is `upload_media.media_seconds`: the longer
+of what its header declares and what its packets run, never the header alone,
+which a client can set to anything.
+
+An upload (a `/api/process` file, an agent `PUT /api/uploads/{id}`, a Thumbnail
+Studio file) is checked and rewritten by `upload_media.normalize` before
+anything else reads it: only single-file containers (`-format_whitelist`, local
+file only), no picture past `UPLOAD_MAX_PIXELS` (decoding stops there), no
+timestamps squeezed under more than `UPLOAD_MAX_FPS` frames a second; the copy
+is an mp4 (mkv when mp4 cannot hold the codecs) under a name the server chose,
+with the first video and audio stream. At most `UPLOAD_CHECK_CONCURRENCY` run
+on the host and two per account (429/503 past that). A metered upload carries
+`SOURCE_CAP_MINUTES` like a URL job, and a Thumbnail Studio copy stops a minute
+past `THUMBNAIL_MAX_SOURCE_MINUTES` (then refused as too long).
+
 ## Cost line and picked stretch (`/api/process/estimate`, `SourceCost.jsx`)
 
 Under the source input the dashboard says what the video will cost before it
@@ -159,8 +175,17 @@ kept `VIDEO_RETENTION_GRACE_DAYS` (7) after the plan ends, as the Terms
 (section 13), the privacy policy and the History tab say. An account that
 falls back to the free plan is skipped by `purge_free_expired` (and by the
 "deleted tomorrow" warning) while `metering.in_paid_grace` holds, then follows
-the free 7-days-per-clip expiry like any other; an account that cannot be free
-is emptied by `purge_expired` after the same grace. The end is
+the free 7-days-per-clip expiry like any other. "Free" for retention
+(`metering.is_free_user`) is any account without a live plan or a month on
+hold, whether or not it may have free minutes: an account on a disposable
+domain is not eligible for minutes and its clips still expire. Only a
+deployment with no free plan has no free libraries; there an account whose
+plan ended is emptied by `purge_expired` after the same grace. Once a day
+`purge_orphan_jobs` walks the bucket for job folders no `projects` or
+`user_videos` row names (an archive without a project row, rows deleted while
+the folder stayed): untouched for the free retention plus the grace, they go
+whole when the owner is gone or on the free expiry; a paid account's are kept.
+The end is
 `metering.plan_ended_at`: the webhook that cancelled it or marked it unpaid,
 never later than the paid period; a checkout that never charged
 (`incomplete*`) was never a plan and gets no grace. A change to this period
@@ -201,6 +226,27 @@ running job): what they want to make (multi-select), how they heard of us, and
 who they are. Closed lists mirrored in the JSX (a test checks), stored in
 `onboarding_surveys` (user-owned; a skip is a row too, so it is asked once), and
 tracked as `SignupSurveyAnswered` with one `goal_<x>` prop per goal.
+
+## Affiliate referrals (`cloud/affiliates.py`, `dashboard/src/lib/affiliate.js`)
+
+The programme (codes, commissions, payouts) runs in a separate portal that
+listens to the same Stripe account and pays the code in the customer metadata
+(`affiliate_code`, `affiliate_click_id`). This repo only carries the code there:
+
+1. `/?ref=CODE` is kept in localStorage (`os_aff`, last click wins, 60 days) and
+   the click is posted to `VITE_AFFILIATE_PORTAL_URL`. Only with marketing
+   consent; without that build variable nothing happens. A click from a paid ad
+   is reported and not kept. Static pages have no banner, so they store nothing
+   and pass the code on in their links.
+2. Right after sign-up the browser posts it to `/api/auth/affiliate`, which
+   applies the programme terms: the account was created after the click and
+   within the window, is minutes old, and its address did not have an erased
+   account. One row per account in `affiliate_referrals` (user-owned).
+3. `ensure_stripe_customer` creates the customer with it. Reading the referral
+   can never fail the sale.
+
+Top-ups are one-time payments without an invoice, so the portal earns nothing on
+them. The figures the page states are `AFFILIATES` in `seo/data.js`.
 
 ## Account erasure (GDPR art. 17, `cloud/account.py`)
 

@@ -26,6 +26,7 @@ import random
 import time
 import subprocess
 
+import ssrf_guard
 import yt_account
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal
@@ -63,13 +64,15 @@ def _D(x) -> Decimal:
 # Duration probing
 # --------------------------------------------------------------------------- #
 def probe_file_minutes(path: str) -> float:
-    """Return the media duration in minutes via ffprobe. Raises on failure."""
-    out = subprocess.check_output(
-        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
-         "-of", "default=noprint_wrappers=1:nokey=1", path],
-        stderr=subprocess.STDOUT,
-    )
-    seconds = float(out.decode().strip())
+    """Return the media duration of a local file in minutes. Raises on failure.
+
+    The longer of the container's declared duration and the length of its
+    packets (``upload_media.media_seconds``): a header can claim a minute for
+    an hour of video, and was billed that minute."""
+    import upload_media
+    seconds = upload_media.media_seconds(path)
+    if seconds <= 0:
+        raise ValueError("no duration")
     return seconds / 60.0
 
 
@@ -489,6 +492,7 @@ def _probe_with_proxies(url, proxies, strategies, static_errors, paid, ck_path):
                     with ssrf_guard.guarded(), yt_dlp.YoutubeDL(opts) as ydl:
                         info = ydl.extract_info(url, download=False)
                 if authed:
+                    session.signed_out()    # sets a signed-out account aside
                     session.ok()
                 from yt_clients import LiveStreamOnAir, live_not_ready
                 if live_not_ready(info):
@@ -518,7 +522,9 @@ def _probe_with_proxies(url, proxies, strategies, static_errors, paid, ck_path):
                     raise
                 last_err = e
                 route_errors.append(str(e)[:300])
-                if authed and yt_account.is_rate_limit(str(e)):
+                if authed and session.signed_out():
+                    session.move_on()   # its requests were anonymous: another account
+                elif authed and yt_account.is_rate_limit(str(e)):
                     session.limited()   # moves to another account if one is awake
                 elif authed and yt_account.is_age_gate(str(e)):
                     session.age_gated()  # an age-verified account may open it
@@ -558,14 +564,33 @@ def _route_name(proxy, proxies) -> str:
         return "proxy"
 
 
+# What a "direct file" link may turn out to be. No playlist format (hls, dash,
+# concat): those make ffprobe fetch further URLs of the file's own choosing.
+_PROBE_FORMATS = ssrf_guard.PLAIN_MEDIA_FORMATS
+
+
 def _ffprobe_url_seconds(url: str, timeout: int = 30) -> float:
-    out = subprocess.check_output(
-        ["ffprobe", "-v", "error", "-rw_timeout", str(timeout * 1_000_000),
-         "-user_agent", "Mozilla/5.0 (OpenShorts probe)",
-         "-show_entries", "format=duration",
-         "-of", "default=noprint_wrappers=1:nokey=1", url],
-        stderr=subprocess.STDOUT, timeout=timeout + 5,
-    )
+    """Duration of a direct media link, read by ffprobe over range requests.
+
+    ffprobe resolves names and follows redirects itself, out of reach of
+    ssrf_guard: a public link that redirects to an address inside the network,
+    a playlist that lists one, or a name that answers public to the check and
+    private to ffprobe's own lookup made this host fetch it. So the redirects
+    are followed here first (every hop checked), and ffprobe reads the final
+    address through a loopback relay (``ssrf_guard.local_relay``) that makes
+    each of its requests here, resolved under the guard; redirects off, and
+    only single-file containers are read.
+    """
+    url = ssrf_guard.final_public_url(url, timeout=min(timeout, 10))
+    with ssrf_guard.local_relay(url, timeout=min(timeout, 10)) as relayed:
+        out = subprocess.check_output(
+            ["ffprobe", "-v", "error", "-rw_timeout", str(timeout * 1_000_000),
+             "-protocol_whitelist", "http,tcp",
+             "-max_redirects", "0", "-format_whitelist", _PROBE_FORMATS,
+             "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", relayed],
+            stderr=subprocess.STDOUT, timeout=timeout + 5,
+        )
     return float(out.decode().strip() or 0)
 
 
@@ -732,9 +757,11 @@ async def in_paid_grace(session, user_id, days: int, now: datetime | None = None
 async def is_free_user(session, user_id) -> bool:
     """User currently on the free tier (no active/trialing sub).
 
-    Used by the retention sweeps: an account whose free minutes were withdrawn
-    (``free_plan_denied``) still keeps its library on the free 7-day expiry,
-    not forever.
+    Used by the retention sweeps only. Without a live plan a library is on the
+    free 7-day expiry whether or not the account may have free minutes: an
+    account that may not (``free_plan_denied``, an address on a disposable
+    domain, an existing account whose domain joined that list later) used to
+    read as "not free" here and kept its clips forever.
     """
     if await _active_subscription(session, user_id):
         return False
@@ -743,10 +770,9 @@ async def is_free_user(session, user_id) -> bool:
     row = await _subscription_row(session, user_id)
     if row is not None and row.status == config.ON_HOLD:
         return False
-    user = await session.get(User, user_id)
-    if user is not None and getattr(user, "free_plan_denied", None):
-        return True
-    return free_plan_eligible(user)
+    # A deployment without a free plan has no free libraries: an account
+    # without a plan there is a lapsed one (purge_expired).
+    return config.FREE_PLAN_MINUTES > 0
 
 
 async def _plan_used_this_period(session, user_id, period_end) -> Decimal:
